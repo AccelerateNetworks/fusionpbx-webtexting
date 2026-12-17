@@ -550,4 +550,19 @@ describe('#80, #71, #85 Template & asset regression guards', () => {
         expect(convoSrc).toContain('contactAddHref');
         expect(convoSrc).toContain('#phone_number=');
     });
+
+    test('#73 All contact lookup queries respect v_contact_phones.phone_country_code', () => {
+        for (const rel of ['loadpreviews.php', 'searchpreviews.php', 'threadlist.php', 'src/Messages.php']) {
+            const phpSrc = readFileSync(resolve(repoRoot, rel), 'utf8');
+            expect(phpSrc, `${rel} should concatenate phone_country_code`).toContain("COALESCE(v_contact_phones.phone_country_code::text, '')");
+        }
+    });
+
+    test('#64 SendBox supports attachments on New-Message and global.ts previews new MMS threads cleanly', () => {
+        const sendBoxSrc = readFileSync(resolve(repoRoot, 'frontend/components/SendBox/SendBox.vue'), 'utf8');
+        const globalSrc = readFileSync(resolve(repoRoot, 'frontend/lib/global.ts'), 'utf8');
+        expect(sendBoxSrc).toContain("location === 'Conversation' || location === 'New-Message'");
+        expect(sendBoxSrc).toContain('Send any pending MMS attachments when starting a new conversation (#64)');
+        expect(globalSrc).toContain("message.contentType === 'message/cpim' ? 'New MMS Message'");
+    });
 });

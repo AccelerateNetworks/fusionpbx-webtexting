@@ -166,7 +166,7 @@ function addThread(key: string, message?: MessageData) {
             const newConversationLink: string = `thread.php?extension_uuid=${message.extensionUUID}&number=${message.to}`;
             const newOutgoingPreview: ThreadPreviewConstructorArgs = {
                 displayName: message.to,
-                bodyPreview: message.body,
+                bodyPreview: message.contentType === 'message/cpim' ? 'New MMS Message' : (message.body ?? ''),
                 link: newConversationLink,
                 timestamp: toIsoUtcTimestamp(message.timestamp),
                 remoteNumber: message.to,
@@ -180,7 +180,7 @@ function addThread(key: string, message?: MessageData) {
             const newConversationLink: string = `thread.php?extension_uuid=${message.extensionUUID}&number=${message.from}`;
             const newIncomingPreview: ThreadPreviewConstructorArgs = {
                 displayName: message.from,
-                bodyPreview: message.body,
+                bodyPreview: message.contentType === 'message/cpim' ? 'New MMS Message' : (message.body ?? ''),
                 link: newConversationLink,
                 timestamp: toIsoUtcTimestamp(message.timestamp),
                 remoteNumber: message.from,

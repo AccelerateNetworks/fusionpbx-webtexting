@@ -167,6 +167,10 @@ export default {
           while (this.pendingAttachments.length > 0) {
             const attachment = this.pendingAttachments.shift();
             await attachment.upload;
+            if (!attachment.uploadedURL) {
+              alert("Attachment upload failed. Please try again.");
+              continue;
+            }
 
             const cpim = new CPIM(attachment.uploadedURL, attachment.file.type);
             if (this.groupUUID) {
@@ -230,10 +234,31 @@ export default {
           this.$refs.textbox.focus();
           return;
         }
-        for (let attachment of this.pendingAttachments) {
-          this.removeAttachment(attachment);
+
+        // Send any pending MMS attachments when starting a new conversation (#64)
+        while (this.pendingAttachments.length > 0) {
+          const attachment = this.pendingAttachments.shift();
+          await attachment.upload;
+          if (!attachment.uploadedURL) {
+            alert("Attachment upload failed. Please try again.");
+            continue;
+          }
+
+          const cpim = new CPIM(attachment.uploadedURL, attachment.file.type);
+          if (this.groupUUID) {
+            cpim.headers["Group-UUID"] = this.groupUUID;
+          }
+          cpim.previewURL = attachment.previewURL;
+
+          const attachmentMsg = this.getMessageData(normalizedTo || undefined);
+          attachmentMsg.cpim = cpim;
+          attachmentMsg.contentType = "message/cpim";
+          attachmentMsg.body = cpim.serialize();
+          if (this.extensionUUID) {
+            attachmentMsg.extensionUUID = this.extensionUUID;
+          }
+          emitter.emit("outbound-message", attachmentMsg);
         }
-        this.pendingAttachments = [];
 
         if (textToSend.length > 0) {
           let message = this.getMessageData(normalizedTo || undefined);
@@ -496,17 +521,16 @@ export default {
       ></textarea>
       <div class="btn-group align-middle dropup p-2">
         <label
-          v-if="location === 'Conversation'"
+          v-if="location === 'Conversation' || location === 'New-Message'"
           for="attachment-upload"
           class="btn btn-attach"
         >
           <span
-            v-if="location === 'Conversation'"
             class="fas fa-paperclip fa-fw"
           ></span>
         </label>
         <input
-          v-if="location === 'Conversation'"
+          v-if="location === 'Conversation' || location === 'New-Message'"
           type="file"
           id="attachment-upload"
           style="display: none"
