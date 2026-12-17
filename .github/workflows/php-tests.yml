@@ -7,24 +7,20 @@ jobs:
       fail-fast: false
       matrix:
         php-version: ['8.2', '8.4']
+    container:
+      image: php:${{ matrix.php-version }}-cli
     steps:
       - name: Check out repository code
         uses: actions/checkout@v4
 
-      - name: Set up PHP ${{ matrix.php-version }}
-        uses: shivammathur/setup-php@v2
-        with:
-          php-version: ${{ matrix.php-version }}
-          tools: phpunit:11
-
       - name: Lint canonicalization PHP files
         run: |
-          for f in src/Canonical.php tests/CanonicalTest.php \
+          for f in src/Canonical.php tests/CanonicalTest.php tests/run_canonical_tests.php \
                    providers/AccelerateNetworks.php providers/Local.php \
                    outbound-hook.php notifications.php messages.php \
                    check-forwarding.php register-forwarding.php admin.php; do
             php -l "$f"
           done
 
-      - name: Run CanonicalTest (shared 1NXXNXXXXXX vectors)
-        run: phpunit tests/CanonicalTest.php
+      - name: Run Canonical wire tests (shared 1NXXNXXXXXX vectors)
+        run: php tests/run_canonical_tests.php
