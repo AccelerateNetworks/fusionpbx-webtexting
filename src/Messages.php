@@ -316,16 +316,38 @@ final class Messages
 
         $displayName = $from;
         if ($contact) {
-            $displayName = $contact['contact_name_given'] . " " . $contact['contact_name_family'];
+            $contactName = trim(($contact['contact_name_given'] ?? '') . " " . ($contact['contact_name_family'] ?? ''));
+            if ($contactName !== '') {
+                $displayName = $contactName;
+            }
         }
+        if ($groupUUID !== null && $groupUUID !== '') {
+            $sql = "SELECT name FROM webtexting_groups WHERE domain_uuid = :domain_uuid AND extension_uuid = :extension_uuid AND group_uuid = :group_uuid LIMIT 1;";
+            $parameters['domain_uuid'] = $domainUUID;
+            $parameters['extension_uuid'] = $extensionUUID;
+            $parameters['group_uuid'] = $groupUUID;
+            $groupName = $database->select($sql, $parameters, 'column');
+            unset($parameters);
+            if (is_string($groupName) && trim($groupName) !== '') {
+                $displayName = trim($groupName) . ' (' . $displayName . ')';
+            }
+        }
+        $pushBody = function_exists('mb_substr') ? mb_substr($body, 0, 500) : substr($body, 0, 500);
         $payload = json_encode(
             [
                 "display_name" => $displayName,
                 "from" => $from,
                 "to" => $to,
-                "body" => $body
-            ]
+                "extension_uuid" => $extensionUUID,
+                "group_uuid" => $groupUUID,
+                "body" => $pushBody
+            ],
+            JSON_INVALID_UTF8_SUBSTITUTE
         );
+        if ($payload === false) {
+            error_log("failed to encode webpush payload");
+            return;
+        }
 
         $sql = "SELECT webtexting_clients.* FROM webtexting_clients, webtexting_subscriptions, v_extensions WHERE ";
         $sql .= "v_extensions.extension_uuid = :extension_uuid AND v_extensions.domain_uuid = :domain_uuid AND ";

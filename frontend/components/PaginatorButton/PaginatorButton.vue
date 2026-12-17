@@ -14,6 +14,7 @@ export default{
     methods:{
 
     paginatorClickFunction(){
+            emitter.emit("load-more-clicked");
             emitter.emit("backfill-previews-requested");
         },
     },

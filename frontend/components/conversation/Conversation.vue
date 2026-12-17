@@ -161,10 +161,33 @@ export default {
         "/app/contacts/contact_edit.php",
       conversationKey: conversationKey,
       messages: new Array<MessageData>(),
+      showAllGroupMembers: false,
       _observer: null as IntersectionObserver | null,
       _handlers: {} as Record<string, any>,
       _touchHandlers: null as null | { el: Element; start: any; move: any; end: any },
     };
+  },
+  computed: {
+    activeGroupMembers(): string[] {
+      const groupId = (this.$route?.query?.group as string) || this.groupUUID;
+      if (!groupId) {
+        return [];
+      }
+      const previewMembers = this.state.previews?.get(groupId)?.groupMembers;
+      if (Array.isArray(previewMembers) && previewMembers.length > 0) {
+        return previewMembers.map(String);
+      }
+      if (Array.isArray(this.groupMembers) && this.groupMembers.length > 0) {
+        return this.groupMembers.map(String);
+      }
+      return [];
+    },
+    contactAddHref(): string {
+      if (this.remoteNumber) {
+        return `${this.contactAddLink}#phone_number=${encodeURIComponent(this.remoteNumber)}`;
+      }
+      return this.contactAddLink;
+    },
   },
 
   mounted() {
@@ -272,6 +295,7 @@ export default {
     },
     groupUUID: function (gUUID) {
       this.messages = [];
+      this.showAllGroupMembers = false;
       if (this.$route.query.group) {
         this.messages = this.state.conversations[this.$route.query.group];
         this.conversationKey = this.$route.query.group;
@@ -396,8 +420,19 @@ export default {
           aria="Go Back to threadlist!"
         ></router-link>
       </div>
-      <div class="m-auto">
+      <div class="m-auto text-center thread-header-title-block">
         <h5 class="m-auto">{{ title }}</h5>
+        <button
+          v-if="this.$route.query.group && activeGroupMembers.length > 0"
+          type="button"
+          class="group-members-toggle"
+          :class="{ expanded: showAllGroupMembers }"
+          :aria-expanded="showAllGroupMembers ? 'true' : 'false'"
+          :title="activeGroupMembers.join(', ')"
+          @click="showAllGroupMembers = !showAllGroupMembers"
+        >
+          {{ activeGroupMembers.join(', ') }}
+        </button>
       </div>
       <div class="justify-content-end">
         <a
@@ -419,7 +454,7 @@ export default {
         </a>
         <a
           v-else
-          :href="contactAddLink"
+          :href="contactAddHref"
           class="white btn btn-large"
           target="_blank"
         >
@@ -499,6 +534,32 @@ export default {
   color: #fff;
   display: flex;
   font-weight: bold;
+}
+
+.thread-header-title-block {
+  min-width: 0;
+  max-width: 75%;
+}
+
+.group-members-toggle {
+  display: block;
+  margin: 0.2rem auto 0 auto;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.9);
+  font-size: 0.78rem;
+  font-weight: normal;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.group-members-toggle.expanded {
+  white-space: normal;
+  word-break: break-word;
 }
 
 .message-container {

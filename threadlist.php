@@ -298,6 +298,21 @@ require_once "footer.php";
     <input type='hidden' name='key_uuid' id='key_uuid' />
 </form>
 
+<div id='modal-ios-notifications' class='modal-window'>
+    <div>
+        <span title="" class='modal-close' onclick="modal_close();">&times;</span>
+        <span class='modal-title'>Enable Notifications on iOS</span>
+        <span class='modal-message'>To enable notifications on iOS, you will need to open WebTexting as a home screen app, <a href="https://acceleratenetworks.com/Phones/WebTexting#addhomescreen" target="_blank" rel="noopener noreferrer">here</a> is a guide you can use.</span>
+        <span class='modal-actions'>
+            <button type='button' alt='Close' title='Close' onclick='modal_close();' class='btn btn-default'><span
+                    class='fas fa-times fa-fw'></span><span class='button-label never pad'>Close</span></button>
+            <a href="https://acceleratenetworks.com/Phones/WebTexting#addhomescreen" target="_blank" rel="noopener noreferrer"
+                onclick="modal_close();" class='btn btn-default' style='float: right; margin-left: 15px'><span
+                    class='fas fa-external-link-alt fa-fw'></span><span class='button-label never pad'>Open Guide</span></a>
+        </span>
+    </div>
+</div>
+
 <script type="text/javascript">
 window.notification_data =
     <?php echo json_encode(array("extension_uuid" => $extension['extension_uuid'], "remote_identifier" => $number)); ?>;

@@ -93,6 +93,20 @@ export const initializeWebTextingContainer =
     app.use(router);
     app.mount("#TEST_DIV_FOR_TESTING_WEBTEXTING");
 
+    // Deep-link from push notification or bookmark (threadlist.php?extension_uuid=...&number=... or &group=...)
+    const initialParams = new URLSearchParams(window.location.search);
+    const deepLinkNumber = initialParams.get("number");
+    const deepLinkGroup = initialParams.get("group");
+    if (deepLinkGroup || deepLinkNumber) {
+      const targetQuery: Record<string, string> = { extension_uuid: opts.extensionUUID };
+      if (deepLinkGroup) {
+        targetQuery.group = deepLinkGroup;
+      } else if (deepLinkNumber) {
+        targetQuery.number = deepLinkNumber;
+      }
+      router.replace({ path: "/thread.php", query: targetQuery });
+    }
+
     // Keep relative sidebar timestamps ticking cleanly inside Vue (#83)
     setInterval(() => {
       state.nowTick = Date.now();

@@ -2,6 +2,7 @@ import { describe, expect, test, beforeEach, vi } from 'vitest';
 import moment from 'moment';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import vm from 'node:vm';
 
 import {
     normalizeSearchQuery,
@@ -23,7 +24,7 @@ import {
     resetInMemoryDraftsForTests,
     StorageLike,
 } from './lib/drafts';
-import { buildPreviews, searchPreviews } from './lib/backfillPreviews';
+import { buildPreviews, loadPreviews, searchPreviews } from './lib/backfillPreviews';
 import { insertMessageInHistory } from './lib/backfill';
 import { backfillFromTimestamp } from './lib/backfillFromTimestamp';
 import { emitter, state } from './lib/global';
@@ -417,5 +418,136 @@ describe('#80, #71, #85 Template & asset regression guards', () => {
         const threadListSrc = readFileSync(resolve(repoRoot, 'frontend/components/ThreadList/ThreadList.vue'), 'utf8');
         expect(threadListSrc).toContain('v-if="!loaded" class="load-animation-container"');
         expect(threadListSrc).toContain('v-if="showNotFound"');
+    });
+
+    test('#82 webtexting-worker.js groups notifications by extension-scoped tag, deep-links to threadlist.php, and never suppresses push notifications silently', async () => {
+        const workerSrc = readFileSync(resolve(repoRoot, 'webtexting-worker.js'), 'utf8');
+        const messagesPhp = readFileSync(resolve(repoRoot, 'src/Messages.php'), 'utf8');
+        const threadPhp = readFileSync(resolve(repoRoot, 'thread.php'), 'utf8');
+
+        const listeners: Record<string, (ev: any) => void> = {};
+        const showNotification = vi.fn(async () => {});
+        const openWindow = vi.fn(async () => ({ focus: vi.fn(async () => {}) }));
+        const focusedTab = {
+            url: 'https://pbx.example.com/app/webtexting/thread.php?extension_uuid=ext-1&number=12065551212',
+            focused: true,
+            focus: vi.fn(async () => {}),
+        };
+
+        const sandbox: any = {
+            URL,
+            encodeURIComponent,
+            BroadcastChannel: class {
+                postMessage() {}
+            },
+            self: {
+                origin: 'https://pbx.example.com',
+                skipWaiting: vi.fn(),
+                clients: {
+                    claim: vi.fn(),
+                    matchAll: vi.fn(async () => [focusedTab]),
+                    openWindow,
+                },
+                registration: { showNotification },
+                addEventListener: (name: string, fn: (ev: any) => void) => {
+                    listeners[name] = fn;
+                },
+            },
+        };
+        vm.runInNewContext(workerSrc, sandbox);
+
+        // Extension-scoped tags prevent two extensions in the same browser from overwriting each other
+        expect(sandbox.notificationTagForPayload({ extension_uuid: 'ext-1', from: '12065551212' })).toBe(
+            'webtexting-thread-ext-1-12065551212',
+        );
+        expect(sandbox.notificationTagForPayload({ extension_uuid: 'ext-1', group_uuid: 'grp-9' })).toBe(
+            'webtexting-group-ext-1-grp-9',
+        );
+        // Deep-link URL targets threadlist.php with extension_uuid + number/group
+        expect(sandbox.conversationUrlForPayload('https://pbx.example.com', { extension_uuid: 'ext-1', from: '12065551212' })).toBe(
+            'https://pbx.example.com/app/webtexting/threadlist.php?extension_uuid=ext-1&number=12065551212',
+        );
+        expect(sandbox.conversationUrlForPayload('https://pbx.example.com', { extension_uuid: 'ext-1', group_uuid: 'grp-9' })).toBe(
+            'https://pbx.example.com/app/webtexting/threadlist.php?extension_uuid=ext-1&group=grp-9',
+        );
+
+        // Focused conversation tab still calls showNotification (silent: true) so iOS Safari never revokes push subscription
+        let pushPromise: Promise<any> = Promise.resolve();
+        listeners.push({
+            data: { json: () => ({ extension_uuid: 'ext-1', from: '12065551212', display_name: 'Alice', body: 'Hi' }) },
+            waitUntil: (p: Promise<any>) => {
+                pushPromise = p;
+            },
+        });
+        await pushPromise;
+        expect(showNotification).toHaveBeenCalledWith(
+            'Alice',
+            expect.objectContaining({
+                body: 'Hi',
+                tag: 'webtexting-thread-ext-1-12065551212',
+                silent: true,
+                renotify: false,
+            }),
+        );
+
+        // Clicking a notification for an unopened thread opens the deep-link URL
+        let clickPromise: Promise<any> = Promise.resolve();
+        listeners.notificationclick({
+            notification: {
+                close: vi.fn(),
+                data: { extension_uuid: 'ext-1', group_uuid: 'grp-9' },
+            },
+            waitUntil: (p: Promise<any>) => {
+                clickPromise = p;
+            },
+        });
+        await clickPromise;
+        expect(openWindow).toHaveBeenCalledWith(
+            'https://pbx.example.com/app/webtexting/threadlist.php?extension_uuid=ext-1&group=grp-9',
+        );
+
+        expect(messagesPhp).toContain('"extension_uuid" => $extensionUUID');
+        expect(messagesPhp).toContain('"group_uuid" => $groupUUID');
+        expect(messagesPhp).toContain('JSON_INVALID_UTF8_SUBSTITUTE');
+        expect(threadPhp).toContain('http_build_query');
+    });
+
+    test('#79 & #78 ThreadList preserves previews while loading more, observes sentinel, and loadPreviews errors do not disable pagination', async () => {
+        const threadListSrc = readFileSync(resolve(repoRoot, 'frontend/components/ThreadList/ThreadList.vue'), 'utf8');
+        const paginatorSrc = readFileSync(resolve(repoRoot, 'frontend/components/PaginatorButton/PaginatorButton.vue'), 'utf8');
+        expect(threadListSrc).toContain('load_more_sentinel');
+        expect(threadListSrc).toContain('IntersectionObserver');
+        expect(threadListSrc).toContain('load-more-clicked');
+        expect(threadListSrc).not.toContain('if (this.loaded && this.threadPreviews)');
+        expect(paginatorSrc).toContain('load-more-clicked');
+
+        // A transient network error must NOT permanently emit no-more-previews
+        const noMoreSpy = vi.fn();
+        emitter.on('no-more-previews', noMoreSpy);
+        const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(new Error('offline'));
+        try {
+            await loadPreviews('ext-1', '2026-12-17T18:00:00Z');
+            expect(noMoreSpy).not.toHaveBeenCalled();
+        } finally {
+            emitter.off('no-more-previews', noMoreSpy);
+            fetchSpy.mockRestore();
+        }
+    });
+
+    test('#74 webtexting.js detects iOS non-standalone browsers and opens #modal-ios-notifications with guide link', () => {
+        const webtextingJs = readFileSync(resolve(repoRoot, 'webtexting.js'), 'utf8');
+        const threadlistPhp = readFileSync(resolve(repoRoot, 'threadlist.php'), 'utf8');
+        expect(webtextingJs).toContain('needsIosHomeScreenForPush');
+        expect(webtextingJs).toContain('modal-ios-notifications');
+        expect(threadlistPhp.match(/id='modal-ios-notifications'/g)?.length).toBe(1);
+        expect(threadlistPhp).toContain('https://acceleratenetworks.com/Phones/WebTexting#addhomescreen');
+    });
+
+    test('#52 & #76 Conversation.vue renders expandable group members and appends #phone_number= to Add Contact link', () => {
+        const convoSrc = readFileSync(resolve(repoRoot, 'frontend/components/conversation/Conversation.vue'), 'utf8');
+        expect(convoSrc).toContain('activeGroupMembers');
+        expect(convoSrc).toContain('group-members-toggle');
+        expect(convoSrc).toContain('contactAddHref');
+        expect(convoSrc).toContain('#phone_number=');
     });
 });

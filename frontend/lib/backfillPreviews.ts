@@ -66,6 +66,7 @@ export async function loadPreviews(extensionUUID: string, older_than?: string) {
     fetching = true;
     emitter.emit("previews-loading");
     let temp: ThreadPreviewResponse[] = [];
+    let responseOk = false;
     try {
         const paramsObj: Record<string, string> = { extension_uuid: extensionUUID };
         if (older_than) {
@@ -77,6 +78,7 @@ export async function loadPreviews(extensionUUID: string, older_than?: string) {
             const parsed = await response.json();
             if (Array.isArray(parsed)) {
                 temp = parsed;
+                responseOk = true;
             }
         }
     } catch (e) {
@@ -84,9 +86,7 @@ export async function loadPreviews(extensionUUID: string, older_than?: string) {
     } finally {
         emitter.emit('backfill-preview-complete', temp);
         fetching = false;
-        if (older_than && temp.length < QUERY_LIMIT) {
-            emitter.emit("no-more-previews");
-        } else if (!older_than && temp.length > 0 && temp.length < QUERY_LIMIT) {
+        if (responseOk && temp.length < QUERY_LIMIT) {
             emitter.emit("no-more-previews");
         }
         buildPreviews(temp);

@@ -50,8 +50,47 @@ function urlB64ToUint8Array(base64String) {
     return outputArray;
 }
 
+function isIosDevice() {
+    const ua = navigator.userAgent || '';
+    return (
+        /iPhone|iPad|iPod/i.test(ua) ||
+        (/Macintosh/i.test(ua) && typeof navigator.maxTouchPoints === 'number' && navigator.maxTouchPoints > 1)
+    );
+}
+
+function isStandalonePwa() {
+    return (
+        Boolean(window.navigator.standalone) ||
+        Boolean(window.matchMedia && window.matchMedia('(display-mode: standalone)').matches)
+    );
+}
+
+function needsIosHomeScreenForPush() {
+    return isIosDevice() && !isStandalonePwa();
+}
+
 async function toggleNotifications() {
     console.log("toggling notifications for ", window.notification_data);
+
+    // On iOS/iPadOS browsers outside Home Screen PWA mode, Web Push requires Add to Home Screen (#74)
+    if (needsIosHomeScreenForPush()) {
+        if (typeof modal_open === 'function' && document.getElementById('modal-ios-notifications')) {
+            modal_open('modal-ios-notifications');
+        } else if (confirm('To enable notifications on iOS, you will need to open WebTexting as a Home Screen app. Open the setup guide now?')) {
+            window.open('https://acceleratenetworks.com/Phones/WebTexting#addhomescreen', '_blank', 'noopener,noreferrer');
+        }
+        return;
+    }
+
+    if (isIosDevice() && isStandalonePwa() && !('PushManager' in window)) {
+        alert('Push notifications require iOS 16.4 or later. Please update iOS to enable notifications.');
+        return;
+    }
+
+    if (!navigator.serviceWorker || !('PushManager' in window)) {
+        alert('Push notifications are not supported in this browser.');
+        return;
+    }
 
     const registration = await navigator.serviceWorker.ready;
     var subscription = await registration.pushManager.getSubscription();
@@ -122,7 +161,7 @@ function setNotificationButtonState(notificationState) {
 }
 
 async function refreshNotificationButtonState() {
-    if (!window.notification_data || !navigator.serviceWorker) {
+    if (!window.notification_data || !navigator.serviceWorker || !('PushManager' in window)) {
         return;
     }
     const registration = await navigator.serviceWorker.register('webtexting-worker.js');

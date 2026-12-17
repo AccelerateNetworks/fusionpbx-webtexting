@@ -29,8 +29,11 @@ export default {
             displaySearch: false,
             loaded: false,
             backfillPreviewAvailable: true,
+            pendingManualLoadMoreScroll: false,
+            prevPreviewCount: 0,
             _handlers: {} as Record<string, any>,
             _touchHandlers: null as null | { el: Element; start: any; move: any; end: any },
+            _loadMoreObserver: null as IntersectionObserver | null,
         };
     },
     computed: {
@@ -61,7 +64,8 @@ export default {
             emitter.emit('thread-change',newThread);
         },
         filteredAndSortedPreviews() {
-            if (this.loaded && this.threadPreviews) {
+            // Keep already-loaded previews rendered while fetching more so scroll position is preserved (#78)
+            if (this.threadPreviews) {
                 return new Map<String, ThreadPreviewData>(
                     [...this.threadPreviews]
                         .filter(([key, value]) => previewMatchesFilter(String(key), value, this.filterString))
@@ -115,6 +119,25 @@ export default {
         };
         const onPreviewsDoneLoading = () => {
             this.loaded = true;
+            if (this.pendingManualLoadMoreScroll) {
+                this.pendingManualLoadMoreScroll = false;
+                const currentCount = this.threadPreviews ? this.threadPreviews.size : 0;
+                if (currentCount > this.prevPreviewCount) {
+                    this.$nextTick(() => {
+                        const container = this.$refs.threadlist_table as HTMLElement | undefined;
+                        if (container && typeof container.scrollBy === 'function') {
+                            container.scrollBy({ top: 180, behavior: 'smooth' });
+                        }
+                    });
+                }
+            }
+        };
+        const onLoadMoreClicked = () => {
+            this.prevPreviewCount = this.threadPreviews ? this.threadPreviews.size : 0;
+            this.pendingManualLoadMoreScroll = true;
+        };
+        const onNoMorePreviews = () => {
+            this.backfillPreviewAvailable = false;
         };
 
         this._handlers = {
@@ -123,9 +146,37 @@ export default {
             'update-filter-string': onUpdateFilterString,
             'previews-loading': onPreviewsLoading,
             'previews-done-loading': onPreviewsDoneLoading,
+            'load-more-clicked': onLoadMoreClicked,
+            'no-more-previews': onNoMorePreviews,
         };
         for (const [evt, fn] of Object.entries(this._handlers)) {
             emitter.on(evt, fn);
+        }
+
+        // Auto-trigger Load More when the bottom of the thread list is reached (#79)
+        if (typeof IntersectionObserver !== 'undefined' && this.$refs.load_more_sentinel && this.$refs.threadlist_table) {
+            this._loadMoreObserver = new IntersectionObserver(
+                (entries) => {
+                    for (const entry of entries) {
+                        if (
+                            entry.isIntersecting &&
+                            this.loaded &&
+                            this.backfillPreviewAvailable &&
+                            !this.filterString.trim() &&
+                            this.threadPreviews &&
+                            this.threadPreviews.size > 0
+                        ) {
+                            emitter.emit("backfill-previews-requested");
+                        }
+                    }
+                },
+                {
+                    root: this.$refs.threadlist_table as Element,
+                    rootMargin: '100px',
+                    threshold: 0.1,
+                },
+            );
+            this._loadMoreObserver.observe(this.$refs.load_more_sentinel as Element);
         }
 
         // Sync notification bell icon & dataset.state when returning from MenuList (#71)
@@ -134,6 +185,10 @@ export default {
         }
     },
     beforeUnmount() {
+        if (this._loadMoreObserver) {
+            this._loadMoreObserver.disconnect();
+            this._loadMoreObserver = null;
+        }
         if (this._touchHandlers) {
             this._touchHandlers.el.removeEventListener('touchstart', this._touchHandlers.start);
             this._touchHandlers.el.removeEventListener('touchmove', this._touchHandlers.move);
@@ -170,7 +225,7 @@ export default {
             </div>
         </div>
         <ThreadSearch v-if='true'></ThreadSearch>
-        <div class='threadlist-table'>
+        <div class='threadlist-table' ref="threadlist_table">
             <div class="preview_list_container">
 
                 <div class="conditional_container"  ref="conditional_container">
@@ -185,6 +240,7 @@ export default {
                     <img src="../../../loading-spinner.svg" alt="loading animation" width="75" height="75"/>
                 </div>
                 <PaginatorButton v-show="!filterString.trim()" />
+                <div ref="load_more_sentinel" class="load-more-sentinel" aria-hidden="true"></div>
             </div>
         </div>
         <div class="link-container-container">
