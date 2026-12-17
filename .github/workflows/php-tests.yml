@@ -16,7 +16,7 @@ jobs:
       - name: Lint canonicalization PHP files
         run: |
           for f in src/Canonical.php tests/CanonicalTest.php tests/run_canonical_tests.php \
-                   providers/AccelerateNetworks.php providers/Local.php \
+                   providers/accelerate-networks.php \
                    outbound-hook.php notifications.php messages.php \
                    check-forwarding.php register-forwarding.php admin.php; do
             php -l "$f"
