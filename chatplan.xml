@@ -15,7 +15,7 @@
         <extension name="inbound_fallback_drop">
                 <condition field="inbound" expression="^true$">
                         <action application="set" data="final_delivery=true" inline="true"/>
-                        <action application="log" data="WARNING Dropping unmatched inbound message to ${to_user}"/>
+                        <action application="stop"/>
                 </condition>
         </extension>
 

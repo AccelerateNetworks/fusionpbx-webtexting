@@ -34,6 +34,8 @@ foreach ($data['wire_canonicalization'] as $case) {
 }
 
 $assertSame(null, Canonical::wire(null), 'null input');
+$assertSame(null, Canonical::wire(['2068588757']), 'array input safely returns null');
+$assertSame('12068588757', Canonical::wire(2068588757), 'integer input canonicalized');
 $assertSame('', Canonical::wire(''), 'empty input');
 $assertSame('12068588757', Canonical::wire("\u{00A0}206-858-8757\u{00A0}"), 'NBSP trimmed');
 $assertSame('12068588757', Canonical::wire('2068588757%20'), 'URL-encoded space trimmed');

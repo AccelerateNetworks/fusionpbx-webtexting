@@ -21,8 +21,9 @@ $database = new database;
 
 switch($_POST['fix']) {
     case "inbound_webhook_url":
-        AccelerateNetworks::RegisterInboundRouting($_POST['number'], $desiredWebhookURL);
-        message::add("added SMS destination for ".$_POST['number']);
+        $inboundNumber = Canonical::wire($_POST['number'] ?? null);
+        AccelerateNetworks::RegisterInboundRouting($inboundNumber, $desiredWebhookURL);
+        message::add("added SMS destination for ".$inboundNumber);
         break;
     case "sms_enable":
         $sql = "UPDATE webtexting_destinations SET phone_number = :phone_number WHERE extension_uuid = :extension_uuid AND domain_uuid = :domain_uuid RETURNING *";

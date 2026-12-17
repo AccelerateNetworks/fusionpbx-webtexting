@@ -20,9 +20,15 @@ final class Canonical
      *   (aside from trimming whitespace / URL-encoded spaces on candidate inputs? No: non-NANP
      *   inputs are returned verbatim so callers never suffer unexpected mutations).
      */
-    public static function wire(?string $input): ?string
+    public static function wire(mixed $input): ?string
     {
         if ($input === null) {
+            return null;
+        }
+        if (is_int($input) || is_float($input)) {
+            $input = (string)$input;
+        }
+        if (!is_string($input)) {
             return null;
         }
 
