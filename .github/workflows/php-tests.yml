@@ -13,12 +13,16 @@ jobs:
       - name: Check out repository code
         uses: actions/checkout@v4
 
-      - name: Lint canonicalization PHP files
+      - name: Lint modified PHP files
         run: |
-          for f in src/Canonical.php tests/CanonicalTest.php tests/run_canonical_tests.php \
+          for f in src/Canonical.php src/WebtextingSecrets.php src/WebtextingContacts.php \
+                   src/AccelerateNetworks.php src/S3Helper.php \
+                   tests/CanonicalTest.php tests/run_canonical_tests.php \
                    providers/accelerate-networks.php \
                    outbound-hook.php notifications.php messages.php \
-                   check-forwarding.php register-forwarding.php admin.php; do
+                   check-forwarding.php register-forwarding.php admin.php \
+                   loadpreviews.php searchpreviews.php threadlist.php \
+                   upload-hook.php upload.php; do
             php -l "$f"
           done
 

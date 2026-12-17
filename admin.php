@@ -6,6 +6,7 @@ require_once "resources/header.php";
 require_once "resources/paging.php";
 require_once __DIR__."/vendor/autoload.php";
 require_once __DIR__ . '/src/Canonical.php';
+require_once __DIR__ . '/src/WebtextingSecrets.php';
 
 if(!if_group('superadmin')) {
     echo "access denied";
@@ -179,8 +180,8 @@ foreach($extensions as $extension) {
             if($inboundRouting->callbackUrl != $desiredWebhookURL) {
                 $problems[] = "webhook URL is wrong: <code>".$inboundRouting->callbackUrl."</code> should be <code>".$desiredWebhookURL."</code>";
             }
-            if($inboundRouting->clientSecret  != $_SESSION['webtexting']['acceleratenetworks_inbound_token']['text']){
-                $problems[] = "client secret incorrect.  FusionPBX Client Secret: ". $inboundRouting->clientSecret . " FusionPBX Session Secret: ".$_SESSION['webtexting']['acceleratenetworks_inbound_token']['text'];
+            if(!hash_equals(WebtextingSecrets::get('acceleratenetworks_inbound_token'), (string)$inboundRouting->clientSecret)){
+                $problems[] = "client secret registered with the carrier does not match the acceleratenetworks_inbound_token default setting";
             }
 
             if ($inboundRouting->asDialed != $sms_number) {

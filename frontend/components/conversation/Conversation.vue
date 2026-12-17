@@ -155,6 +155,10 @@ export default {
       pendingAttachment: null,
       atBottom: true,
       title: title,
+      // set by threadlist.php; FusionPBX 5.6 moved contacts from app/ to core/
+      contactAddLink:
+        (window as any).webtextingContactAddLink ||
+        "/app/contacts/contact_edit.php",
       conversationKey: conversationKey,
       messages: new Array<MessageData>(),
     };
@@ -359,7 +363,7 @@ export default {
         </a>
         <a
           v-else
-          href="/app/contacts/contact_edit.php"
+          :href="contactAddLink"
           class="white btn btn-large"
           target="_blank"
         >
