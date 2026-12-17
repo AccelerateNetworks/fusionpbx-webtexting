@@ -1,4 +1,5 @@
 <?php
+require_once __DIR__ . '/WebtextingSecrets.php';
 use GuzzleHttp\Promise\Create;
 use GuzzleHttp\Promise\RejectedPromise;
 use Aws\Credentials\Credentials;
@@ -9,8 +10,8 @@ class S3Helper
     private static function _credentials()
     {
         return function () {
-            $key = $_SESSION['webtexting']['aws_access_key_id']['text'];
-            $secret = $_SESSION['webtexting']['aws_secret_key']['text'];
+            $key = WebtextingSecrets::get('aws_access_key_id');
+            $secret = WebtextingSecrets::get('aws_secret_key');
             if ($key && $secret) {
                 return Create::promiseFor(new Credentials($key, $secret, null));
             }
@@ -28,7 +29,7 @@ class S3Helper
                 'version' => 'latest',
                 'region'  => 'us-east-1',
                 'use_path_style_endpoint' => false,
-                'endpoint' => $_SESSION['webtexting']['mms_bucket_endpoint']['text'],
+                'endpoint' => WebtextingSecrets::get('mms_bucket_endpoint'),
                 'credentials' => S3Helper::_credentials(),
             ]
         );
@@ -39,7 +40,7 @@ class S3Helper
         $s3 = S3Helper::_getS3Client();
         $cmd = $s3->getCommand(
             'GetObject', [
-                'Bucket' => $_SESSION['webtexting']['mms_bucket']['text'],
+                'Bucket' => WebtextingSecrets::get('mms_bucket'),
                 'Key' => S3Helper::_extractKey($url),
             ]
         );
@@ -53,7 +54,7 @@ class S3Helper
     {
         return S3Helper::_getS3Client()->HeadObject(
             [
-                'Bucket' => $_SESSION['webtexting']['mms_bucket']['text'],
+                'Bucket' => WebtextingSecrets::get('mms_bucket'),
                 'Key' => S3Helper::_extractKey($url),
             ]
         );
@@ -63,7 +64,7 @@ class S3Helper
     {
         $result = S3Helper::_getS3Client()->getObject(
             [
-                'Bucket' => $_SESSION['webtexting']['mms_bucket']['text'],
+                'Bucket' => WebtextingSecrets::get('mms_bucket'),
                 'Key' => S3Helper::_extractKey($url),
             ]
         );
@@ -75,10 +76,10 @@ class S3Helper
     {
         $s3 = S3Helper::_getS3Client();
         $cmd = $s3->getCommand('PutObject', [
-            'Bucket' => $_SESSION['webtexting']['mms_bucket']['text'],
+            'Bucket' => WebtextingSecrets::get('mms_bucket'),
             'Key' => $uploadPath,
         ]);
-        $testbucketeer = $_SESSION['webtexting']['mms_bucket']['text'];
+        $testbucketeer = WebtextingSecrets::get('mms_bucket');
         $testKEY = $uploadPath;
         $request = $s3->createPresignedRequest($cmd, '+1 hour');
 
@@ -89,13 +90,13 @@ class S3Helper
     {
         $s3 = S3Helper::_getS3Client();
         $s3->putObject([
-            'Bucket'      => $_SESSION['webtexting']['mms_bucket']['text'],
+            'Bucket'      => WebtextingSecrets::get('mms_bucket'),
             'Key'         => $key,
             'SourceFile'  => $filePath,
             'ContentType' => $contentType,
         ]);
-        return $_SESSION['webtexting']['mms_bucket_endpoint']['text']
-            . "/" . $_SESSION['webtexting']['mms_bucket']['text']
+        return WebtextingSecrets::get('mms_bucket_endpoint')
+            . "/" . WebtextingSecrets::get('mms_bucket')
             . "/" . $key;
     }
 
@@ -106,8 +107,8 @@ class S3Helper
     public static function canonicalize(string $url): string
     {
         $key = S3Helper::_extractKey($url);
-        return $_SESSION['webtexting']['mms_bucket_endpoint']['text']
-            . '/' . $_SESSION['webtexting']['mms_bucket']['text']
+        return WebtextingSecrets::get('mms_bucket_endpoint')
+            . '/' . WebtextingSecrets::get('mms_bucket')
             . '/' . $key;
     }
 
@@ -121,8 +122,8 @@ class S3Helper
      */
     private static function _extractKey(string $url): string
     {
-        $endpoint = $_SESSION['webtexting']['mms_bucket_endpoint']['text'];
-        $bucket   = $_SESSION['webtexting']['mms_bucket']['text'];
+        $endpoint = WebtextingSecrets::get('mms_bucket_endpoint');
+        $bucket   = WebtextingSecrets::get('mms_bucket');
 
         $pathOnly = explode('?', $url, 2)[0];
 

@@ -3,6 +3,7 @@ require_once "root.php";
 require_once "resources/require.php";
 require_once "resources/check_auth.php";
 require_once 'vendor/autoload.php';
+require_once __DIR__ . '/src/WebtextingSecrets.php';
 
 if ($_SERVER['REQUEST_METHOD'] != 'POST') {
     http_response_code(400);
@@ -21,5 +22,5 @@ $uploadPath = "outbound/".uuid()."/".$body->filename;
 
 echo json_encode(array(
     'upload_url' => S3Helper::GetUploadURL($uploadPath),
-    'download_url' => $_SESSION['webtexting']['mms_bucket_endpoint']['text']."/".$_SESSION['webtexting']['mms_bucket']['text']."/".$uploadPath,
+    'download_url' => WebtextingSecrets::get('mms_bucket_endpoint')."/".WebtextingSecrets::get('mms_bucket')."/".$uploadPath,
 ));

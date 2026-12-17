@@ -114,15 +114,7 @@ if (!upload_hook_content_type_allowed($detected)) {
     die();
 }
 
-// ── Load S3 credentials (same pattern as outbound-hook.php) ──
-$credSql = "SELECT default_setting_subcategory, default_setting_value
-            FROM v_default_settings
-            WHERE default_setting_subcategory IN
-                ('mms_bucket','mms_bucket_endpoint','aws_access_key_id','aws_secret_key')";
-foreach ((new database)->select($credSql, [], 'all') as $cred) {
-    $_SESSION['webtexting'][$cred['default_setting_subcategory']]['text']
-        = $cred['default_setting_value'];
-}
+// S3 credentials: S3Helper reads them through WebtextingSecrets (memory only, not the session)
 
 // ── Write to S3 (stream from disk; no file_get_contents of the whole blob) ──
 // Unsigned URL — Messages::_outgoing() presigns for carrier delivery.
