@@ -1,5 +1,6 @@
 <?php
 require_once __DIR__."/vendor/autoload.php";
+require_once __DIR__ . '/src/Canonical.php';
 require_once "root.php";
 require_once "resources/require.php";
 //require_once "resources/check_auth.php";
@@ -43,7 +44,7 @@ $domain_name = $event->from_host;
 
 if (isset($event->extensionUUID)) {
     // Web UI payload (Ian's webtexting)
-    $to = $event->to;
+    $to = Canonical::wire($event->to);
     $contentType = $event->contentType;
     $body = rawurldecode($event->body);
     $dedupeID = rawurldecode($event->id);
@@ -51,7 +52,7 @@ if (isset($event->extensionUUID)) {
 } else {
     // FreeSWITCH event payload (from chatplan Lua via mod_curl)
     // extension_uuid set by chatplan: ${user_data(${from_user}@${from_host} var extension_uuid)}
-    $to = $event->to_user;
+    $to = Canonical::wire($event->to_user);
     $contentType = isset($event->type) ? $event->type : 'text/plain';
     $body = isset($event->_body) ? rawurldecode($event->_body) : '';
     $dedupeID = isset($event->{'sip_h_X-Message-ID'}) ? $event->{'sip_h_X-Message-ID'} : uuid();

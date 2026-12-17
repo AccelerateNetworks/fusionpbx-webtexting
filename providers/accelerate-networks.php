@@ -2,6 +2,7 @@
 require_once "root.php";
 require_once "resources/require.php";
 require_once __DIR__ . "/../vendor/autoload.php";
+require_once __DIR__ . '/../src/Canonical.php';
 //put db call to grab all the credentials we need for DO, S3, and callpipe.
 $sql = "SELECT default_setting_subcategory, default_setting_value FROM v_default_settings  WHERE default_setting_subcategory='auth_secret' OR default_setting_subcategory='auth_email' OR default_setting_subcategory='mms_bucket' OR default_setting_subcategory='mms_bucket_endpoint' OR default_setting_subcategory='aws_access_key_id' OR default_setting_subcategory='aws_secret_key' OR default_setting_subcategory='acceleratenetworks_inbound_token'
 ORDER BY default_setting_subcategory DESC";
@@ -40,9 +41,12 @@ function incoming()
         die();
     }
 
+    $from = Canonical::wire($body->{'From'} ?? null);
+    $to = Canonical::wire($body->{'To'} ?? null);
+
     $success = false;
     if ($body->{'MessageType'} == "0") {
-        $success = Messages::IncomingSMS($body->{'From'}, $body->{'To'}, $body->{'Content'});
+        $success = Messages::IncomingSMS($from, $to, $body->{'Content'});
     } else {
         // `Content` is a comma-separated filename list aligned with `MediaURLs` by index
         // (e.g. "part-003.txt,part-002.mp4,part-001.SMIL,"). Usually has a trailing comma.
@@ -50,7 +54,8 @@ function incoming()
             array_map('trim', explode(',', $body->{'Content'} ?? '')),
             fn($f) => $f !== ''
         ));
-        $success = Messages::IncomingMMS($body->{'From'}, $body->{'To'}, $body->{'MediaURLs'}, $filenames, $body->{'AdditionalRecipients'});
+        $additionalRecipients = Canonical::wireList($body->{'AdditionalRecipients'} ?? null);
+        $success = Messages::IncomingMMS($from, $to, $body->{'MediaURLs'}, $filenames, $additionalRecipients);
     }
 
     if ($success) {
