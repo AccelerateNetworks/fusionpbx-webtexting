@@ -63,6 +63,7 @@ final class WebtextingSecrets
         umask($umask);
         if ($written === false || !@rename($tmp, self::TOKEN_CACHE)) {
             @unlink($tmp);
+            error_log('webtexting: failed to write API token cache ' . self::TOKEN_CACHE);
         }
     }
 }
