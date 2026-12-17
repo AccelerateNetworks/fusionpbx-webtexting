@@ -79,8 +79,26 @@ final class AccelerateNetworks {
             return $token = $access;
         }
         error_log("webtexting: Accelerate Networks API login failed (HTTP ".$res->getStatusCode().")");
-        echo "<script>alert('Invalid Credentials: Contact support@acceleratenetworks.com');</script>";
+        if (self::isHtmlResponse()) {
+            echo "<script>alert('Invalid Credentials: Contact support@acceleratenetworks.com');</script>";
+        }
         return $token = '';
+    }
+
+    private static function isHtmlResponse(): bool {
+        if (PHP_SAPI === 'cli' || PHP_SAPI === 'phpdbg') {
+            return false;
+        }
+        foreach (headers_list() as $header) {
+            if (stripos($header, 'content-type:') === 0 && stripos($header, 'text/html') === false) {
+                return false;
+            }
+        }
+        $accept = $_SERVER['HTTP_ACCEPT'] ?? '';
+        if ($accept !== '' && stripos($accept, 'application/json') !== false && stripos($accept, 'text/html') === false) {
+            return false;
+        }
+        return true;
     }
 
     private static function saveToken($res): string {
