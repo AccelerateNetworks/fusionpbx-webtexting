@@ -11,7 +11,7 @@ jobs:
       image: php:${{ matrix.php-version }}-cli
     steps:
       - name: Check out repository code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Lint modified PHP files
         run: |
