@@ -1,6 +1,7 @@
 import { CPIM } from './CPIM';
 import { emitter, state, MessageData } from './global';
 import moment from 'moment';
+import { parseUtcTimestamp } from './timestamps';
 
 type BackfillResponse = {
     messages: BackfilMessage[],
@@ -61,14 +62,14 @@ export async function BackfillMessages(extensionUUID: string, remoteNumber?: str
             console.log("[backfill.BackfillMessages] received", response.messages.length, "message from backlog");
             for (let i = 0; i < response.messages.length; i++) {
                 let m = response.messages[i];
-                //console.log(m)
+                const parsedTs = parseUtcTimestamp(m.start_stamp) || moment.utc();
                 switch (m.content_type) {
                     case "text/plain":
                         //types
                         insertMessageInHistory(remoteNumber, {
                             direction: m.direction,
                             contentType: m.content_type,
-                            timestamp: moment.utc(m.start_stamp),
+                            timestamp: parsedTs,
                             id: m.message_uuid,
                             from: m.from_number,
                             to: m.to_number,
@@ -86,7 +87,7 @@ export async function BackfillMessages(extensionUUID: string, remoteNumber?: str
                         insertMessageInHistory(key, {
                             direction: m.direction,
                             contentType: m.content_type,
-                            timestamp: moment.utc(m.start_stamp),
+                            timestamp: parsedTs,
                             id: m.message_uuid,
                             from: m.from_number,
                             to: m.to_number,
@@ -98,50 +99,49 @@ export async function BackfillMessages(extensionUUID: string, remoteNumber?: str
                 }
             }
 
-
-            fetching = false;
-            //console.log('backfill request complete');
-
             if (response.messages.length == 0) {
                 emitter.emit('conversation-fully-backfilled');
             }
 
         }
         else {
-            //console.log("no messages found for ", params);
             emitter.emit('conversation-fully-backfilled');
         }
         emitter.emit('backfill-complete');
 
     } catch (e) {
-        fetching = false;
         console.log('[backfill.BackfillMessages] backfill error:', e);
+    } finally {
+        fetching = false;
     }
 }
 
-//emits: "update-last-message" w/ message for each message added to history
-
-export function insertMessageInHistory(key: string, message: MessageData) {
-    //check for message in history
-    //console.log("message", message);
+// Inserts a message into a conversation history sorted by timestamp,
+// deduplicating by message ID. Returns true if inserted, false if duplicate.
+export function insertMessageInHistory(key: string, message: MessageData): boolean {
+    if (!key) {
+        return false;
+    }
     if (state.conversations[key]) {
+        if (message.id) {
+            const existing = state.conversations[key].find((m) => m.id === message.id);
+            if (existing) {
+                if (message.delivered !== undefined) {
+                    existing.delivered = message.delivered;
+                }
+                return false;
+            }
+        }
         for (let i = 0; i < state.conversations[key].length; i++) {
             if (state.conversations[key][i].timestamp.isAfter(message.timestamp)) {
                 state.conversations[key].splice(i, 0, message);
-
-                return;
+                return true;
             }
-            //insert the message where it belongs in the history based on timestamp
         }
-
-
     }
-    //add a new history if no history is found
     else {
         state.conversations[key] = new Array<MessageData>();
     }
-    // message not found in loaded history, append to end    
     state.conversations[key].push(message);
-    //emitter.emit("update-last-message", message)
-
+    return true;
 }

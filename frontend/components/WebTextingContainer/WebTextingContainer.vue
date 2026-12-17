@@ -4,6 +4,7 @@ import ThreadList from '../ThreadList/ThreadList.vue';
 import moment from 'moment';
 import NewMessage from '../NewMessage.vue';
 import { backfillFromTimestamp } from '../../lib/backfillFromTimestamp';
+import { BackfillMessages } from '../../lib/backfill';
 import { saveTemplate, saveTemplateQuery, } from '../../lib/saveTemplates';
 import { useMatchMedia } from '../../lib/matchMedia';
 import { emitter, MessageData, ThreadChangePayload, state, ThreadPreviewData, updateMessageStatus, MessageSuccessPayload, updateCurrentSessionStartTime } from '../../lib/global';
@@ -14,6 +15,9 @@ import { registerForwardAddress, registerForwardingRequest } from '../../lib/mes
 import AlertFactory from '../Alerts/AlertFactory.vue';
 import { checkIfForwardedAddress, checkForwardingRequest } from '../../lib/checkIfForwarded';
 import { ForwardingCheckResponseObject } from '../EmailForwardMenu/EmailForwardMenu.vue';
+import { toIsoUtcTimestamp } from '../../lib/timestamps';
+
+const RESUME_REFRESH_THROTTLE_MS = 1500;
 
 //this component kind of functions as a partial state controller for the app
 export default {
@@ -52,7 +56,20 @@ export default {
         let remoteNumber = '';
         let email = '';
         let emailVerified = ''
-        return { contactEditLink, title, smallScreen, state: state, previews: state.previews, loadedPreviews, threadUUID, email, emailVerified };
+        return {
+            contactEditLink,
+            title,
+            smallScreen,
+            state: state,
+            previews: state.previews,
+            loadedPreviews,
+            threadUUID,
+            email,
+            emailVerified,
+            lastResumeRefreshAt: 0,
+            _pollingInterval: null as ReturnType<typeof setInterval> | null,
+            _handlers: {} as Record<string, any>,
+        };
     },
     methods: {
         calculateDisplayName() {
@@ -70,84 +87,88 @@ export default {
             return "tested";
         },
         updateLastMessage(message: MessageData) {
-            // const timezoneOffset = new Date().getTimezoneOffset();
-            let now: moment.Moment = moment.utc(Date.now());
-            //const timestamp:Date = now.toUTCString();
-            //now = now + timezoneOffset;
-            if (message.contentType == "message/cpim") {
-                //outbound message case
-                if (message.direction == 'outgoing') {
-                    if (message.cpim.headers['group-uuid']) {
-                        let temp = this.state.previews.get(message.cpim.headers['group-uuid']);
-                        temp.bodyPreview = "New MMS Message";
-                        temp.timestamp = now;
-                        this.state.previews.set(message.cpim.headers['group-uuid'], temp);
-                    } else if (message.cpim.headers["Group-UUID"]) {
-                        let temp = this.state.previews.get(message.cpim.headers['Group-UUID']);
-                        temp.bodyPreview = "New MMS Message";
-                        temp.timestamp = now;
-                        this.state.previews.set(message.cpim.headers['Group-UUID'], temp);
-                    }
-                    else {
-                        if (this.$route.query.number) {
-                            let temp = this.state.previews.get(this.$route.query.number);
-                            //console.log(this.state.previews.get(this.$route.query.number), " ", this.$route.query.number);
-                            temp.bodyPreview = "New MMS Message";
-                            temp.timestamp = now;
-                            this.state.previews.set(this.$route.query.number, temp);
-                        }
-                    }
-                }
-                else if (message.direction == 'incoming') {
-                    if (message.cpim.headers['group-uuid']) {
-                        let temp = this.state.previews.get(message.cpim.headers['group-uuid']);
-                        temp.bodyPreview = "New MMS Message";
-                        temp.timestamp = now;
-                        this.state.previews.set(message.cpim.headers['group-uuid'], temp);
-                        return;
-                    } else if (message.cpim.headers["Group-UUID"]) {
-                        let temp = this.state.previews.get(message.cpim.headers['Group-UUID']);
-                        temp.bodyPreview = "New MMS Message";
-                        temp.timestamp = now;
-                        this.state.previews.set(message.cpim.headers['Group-UUID'], temp);
-                        return;
-                    }
-                    else {
-                        if (this.$route.query.number) {
-                            let temp = this.state.previews.get(this.$route.query.number);
-                            //console.log(this.state.previews.get(this.$route.query.number), " ", this.$route.query.number);
-                            temp.bodyPreview = "New MMS Message";
-                            temp.timestamp = now;
-                            this.state.previews.set(this.$route.query.number, temp);
-                            return;
-                        }
-                    }
-                }
+            if (!message) {
+                return;
             }
-            else {
-                if (message.from == this.ownNumber) {
-                    //set this.state.previews.get(message.to)bodyPreview to message.body
-                    if (this.state.previews.get(message.to)) {
-                        let temp = this.state.previews.get(message.to);
-                        temp.bodyPreview = message.body;
-                        temp.timestamp = now.toString();
-                        this.state.previews.set(message.to, temp);
+            const isoTimestamp = toIsoUtcTimestamp(message.timestamp);
+            const setPreview = (previewKey: string | undefined | null, bodyText: string) => {
+                if (!previewKey) {
+                    return false;
+                }
+                const temp = this.state.previews.get(previewKey);
+                if (!temp) {
+                    return false;
+                }
+                temp.bodyPreview = bodyText;
+                temp.timestamp = isoTimestamp;
+                this.state.previews.set(previewKey, temp);
+                return true;
+            };
+
+            if (message.contentType == "message/cpim") {
+                const groupKey =
+                    message.cpim?.headers?.['group-uuid'] ||
+                    message.cpim?.headers?.['Group-UUID'];
+                if (groupKey) {
+                    if (setPreview(groupKey, "New MMS Message")) {
+                        return;
+                    }
+                } else {
+                    const soloKey =
+                        message.direction === 'incoming'
+                            ? message.from
+                            : message.to || (this.$route.query.number as string | undefined);
+                    if (setPreview(soloKey, "New MMS Message")) {
                         return;
                     }
                 }
-                else if (message.to == undefined) {
-                    //set this.state.previews.get(message.from)bodyPreview to message.body
-                    if (this.state.previews.get(message.from)) {
-                        let temp = this.state.previews.get(message.from);
-                        temp.bodyPreview = message.body;
-                        temp.timestamp = now.toString();
-                        this.state.previews.set(message.from, temp);
-                        return;
-                    }
+            } else {
+                const previewKey =
+                    message.direction === 'incoming'
+                        ? message.from
+                        : message.from == this.ownNumber
+                            ? message.to
+                            : message.to || message.from;
+                if (setPreview(previewKey, message.body ?? '')) {
+                    return;
                 }
             }
             this.$forceUpdate();
-        }
+        },
+        async handleDocumentUnhidden() {
+            const nowMs = Date.now();
+            if (nowMs - this.lastResumeRefreshAt < RESUME_REFRESH_THROTTLE_MS) {
+                return;
+            }
+            this.lastResumeRefreshAt = nowMs;
+
+            // M4: await message backfills BEFORE loadPreviews so the server's authoritative
+            // unread count (`newMessages`) always lands last and never double-counts.
+            const activeNumber = (this.$route.query.number as string | undefined) || undefined;
+            const activeGroup = (this.$route.query.group as string | undefined) || undefined;
+
+            await backfillFromTimestamp(this.extensionUUID, state.currentSessionStartTime);
+            if (activeNumber || activeGroup) {
+                const activeKey = activeGroup || activeNumber!;
+                const existing = this.state.conversations[activeKey];
+                if (!existing || existing.length === 0) {
+                    // Conversation cache was cleared (e.g. >30 messages saturated global backfill) or not yet loaded
+                    await BackfillMessages(this.extensionUUID, activeNumber, activeGroup);
+                } else {
+                    // Anchor on the newest server-backed message, falling back to session start
+                    let anchor: string | undefined = state.currentSessionStartTime;
+                    for (let i = existing.length - 1; i >= 0; i--) {
+                        const msg = existing[i];
+                        if (msg && msg.timestamp && typeof msg.timestamp.toISOString === 'function') {
+                            anchor = msg.timestamp.toISOString();
+                            break;
+                        }
+                    }
+                    await backfillFromTimestamp(this.extensionUUID, anchor, activeNumber, activeGroup);
+                }
+            }
+            await loadPreviews(this.extensionUUID);
+        },
     },
     watch: {
         threadPreviews: {
@@ -171,79 +192,77 @@ export default {
         loadPreviews(this.extensionUUID, state.oldestMessage);
     },
     mounted() {
-         let  pollingInterval = null;
-        emitter.on('document-unhidden', () => {
-            //console.log("document unhidden - wtc");
-            loadPreviews(this.extensionUUID);
+        const register = (event: string, fn: any) => {
+            this._handlers[event] = fn;
+            emitter.on(event, fn);
+        };
+        register('document-unhidden', () => {
+            this.handleDocumentUnhidden();
         });
-        emitter.on('thread-change', (payload: ThreadChangePayload) => {
+        register('thread-change', (payload: ThreadChangePayload) => {
             this.contactEditLink = payload.editLink;
             this.threadUUID = payload.threadUUID;
-            //console.log(`wtc thread change ${payload.threadUUID}`)
             this.title = payload.key;
             const updateUserLastSeenObject = { thread_uuid: payload.threadUUID, extension_uuid: this.$route.query.extension_uuid }
             emitter.emit("conversation-accessed", updateUserLastSeenObject)
             emitter.emit('thread-changed', payload.key);
         });
-        emitter.on("new-message-ingested", (message: MessageData) => {
-            //console.log(`Message: ${message.body}`);
-            //console.log("time to fetch");
+        register("new-message-ingested", (message: MessageData) => {
         });
-        emitter.on("update-last-message", (message: MessageData) => {
+        register("update-last-message", (message: MessageData) => {
             this.updateLastMessage(message);
         });
-        emitter.on("thread-search-request", async (queryString: string) => {
-            if (this.$route.query.extension_uuid) {
-                this.loaded = false;
+        register("thread-search-request", async (queryString: string) => {
+            const extUUID = (this.$route.query.extension_uuid as string) || this.extensionUUID;
+            if (extUUID) {
                 this.loadedPreviews = false;
-                await searchPreviews(queryString, this.$route.query.extension_uuid);
+                await searchPreviews(queryString, extUUID);
             }
             else {
-                alert("No Extension detected. Reload the page")
+                emitter.emit("previews-done-loading");
+                alert("No Extension detected. Reload the page");
             }
         });
-        emitter.on("previews-built-and-loaded", () => {
+        register("previews-built-and-loaded", () => {
             this.loadedPreviews = true;
-            this.load = true;
         });
-        emitter.on("backfill-previews-requested", () => {
+        register("backfill-previews-requested", () => {
             loadPreviews(this.extensionUUID, state.oldestMessage);
         });
-        emitter.on("add-template", async (queryString: saveTemplateQuery) => {
+        register("add-template", async (queryString: saveTemplateQuery) => {
             if (queryString.template_uuid) {
                 queryString.template_uuid = null;
             }
             queryString.extension_uuid = this.extensionUUID;
             await saveTemplate(queryString);
         });
-        emitter.on("edit-template", async (queryString: saveTemplateQuery) => {
+        register("edit-template", async (queryString: saveTemplateQuery) => {
             queryString.extension_uuid = this.extensionUUID;
             await saveTemplate(queryString);
         });
-        emitter.on("load-templates", async (queryString: loadTemplateQuery) => {
+        register("load-templates", async (queryString: loadTemplateQuery) => {
             queryString.extension_uuid = this.extensionUUID;
             return await loadTemplates(queryString);
         });
-        emitter.on("delete-template-request", async (args: deleteTemplateQuery) => {
+        register("delete-template-request", async (args: deleteTemplateQuery) => {
             args.extension_uuid = this.extensionUUID;
             await deleteTemplate(args);
         });
 
-        emitter.on("register-email-forwarding", async (args: registerForwardingRequest) => {
+        register("register-email-forwarding", async (args: registerForwardingRequest) => {
             args.extension_uuid = this.extensionUUID;
             await registerForwardAddress(args)
         });
-        emitter.on("forwarded-email-check", async (args: checkForwardingRequest) => {
-            //console.log("check if email already registered")
+        register("forwarded-email-check", async (args: checkForwardingRequest) => {
             args.extension_uuid = this.extensionUUID;
             await checkIfForwardedAddress(args);
-        })
-        emitter.on("forwarding-check-response", (args: ForwardingCheckResponseObject) => {
+        });
+        register("forwarding-check-response", (args: ForwardingCheckResponseObject) => {
             this.$data.email = args.email;
             this.$data.emailVerified = args.emailVerified
             emitter.emit('returned-forwarding-check', args);
-        })
-        emitter.on("completed-email-forwarding-registration", (args: ForwardingCheckResponseObject) => {
+        });
+        register("completed-email-forwarding-registration", (args: ForwardingCheckResponseObject) => {
             this.$data.email = args.email;
             if (args.email.length > 0) {
                 this.$data.emailVerified = true;
@@ -254,60 +273,59 @@ export default {
                 args.emailVerified = false;
             }
             emitter.emit("email-forwarding-register-success", args);
-        })
-        emitter.on("update-db-message-failed", (payload) => {
-            //console.log("update db message failed called in wtc");
         });
-        emitter.on("message-success", (payload: MessageSuccessPayload) =>{
-            //update message matching payload.messageuuid with status it sent 
-            //console.log(payload);
+        register("update-db-message-failed", (payload) => {
+        });
+        register("message-success", (payload: MessageSuccessPayload) => {
             updateMessageStatus(payload.key, payload.id, true);
-        })
-
-        emitter.on("last-checked-timestamp", (timestamp: string) => {
-            updateCurrentSessionStartTime(timestamp);
-        })
-
-        emitter.on('backfill-poll-complete', () => {
-            //state.currentSessionStartTime = new Date(Date.now()).toISOString();
-            //this.$forceUpdate();
         });
-        emitter.on("group-dropup-selection-recieved", (uuid: string) => {
+
+        register("last-checked-timestamp", (timestamp: string) => {
+            updateCurrentSessionStartTime(timestamp);
+        });
+
+        register('backfill-poll-complete', () => {
+        });
+        register("group-dropup-selection-recieved", (uuid: string) => {
             console.log("dev test menu", uuid);
             emitter.emit("dev-menu-group-selection", uuid);
         });
-        emitter.on('web-socket-error', (err: Error) => {
+        register('web-socket-error', (err: Error) => {
             console.log("web socket error received in wtc", err);
             console.log("state.polling: ", state.polling);
             if (state.polling) {
-                //if polling already, do nothing
                 console.log("Web Socket Error while attempting to reconnect")
             }
             else {
                 console.log("Web socket error starting 10 second polling interval")
                 state.polling = true;
-                pollingInterval = setInterval(() => backfillFromTimestamp(this.extensionUUID, state.currentSessionStartTime, undefined, undefined), 10000)
+                this._pollingInterval = setInterval(() => backfillFromTimestamp(this.extensionUUID, state.currentSessionStartTime, undefined, undefined), 10000)
             }
-            //if (1st w-s-e) then start the polling interval for backfill from timestamp, else do nothing
-        })
-        emitter.on('web-socket-connected', () => {
+        });
+        register('web-socket-connected', () => {
             console.log("web socket connected received in wtc");
-            
-        })
-        emitter.on('web-socket-registered', () => {
+        });
+        register('web-socket-registered', () => {
             console.log("web socket registered received in wtc");
-            if(state.polling) {
-                //if polling already, stop
+            if (state.polling) {
                 state.polling = false;
-                clearInterval(pollingInterval);
+                if (this._pollingInterval) {
+                    clearInterval(this._pollingInterval);
+                    this._pollingInterval = null;
+                }
             }
-            else {
-                //if not polling, do nothing
-            }
-        })
-        //used in test environment since ws doesn't work there
-        //setInterval(() => backfillFromTimestamp(this.extensionUUID, state.currentSessionStartTime, undefined, undefined), 10000)
-
+        });
+    },
+    beforeUnmount() {
+        if (this._pollingInterval) {
+            clearInterval(this._pollingInterval);
+            this._pollingInterval = null;
+            state.polling = false;
+        }
+        for (const [evt, fn] of Object.entries(this._handlers)) {
+            emitter.off(evt, fn);
+        }
+        this._handlers = {};
     },
 }
 </script>

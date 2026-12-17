@@ -279,13 +279,13 @@ require_once "footer.php";
 <link rel="stylesheet" href="src/footer.css" />
 <form method='post' action='group-rename.php' value="rename-group">
     <input type="hidden" name="action" value="group_name_change" />
-    <input type="hidden" name="extension_uuid" value="<?php echo $extension['extension_uuid']; ?>" />
-    <input type="hidden" name="group" value="<?php echo $_GET['group']; ?>" />
+    <input type="hidden" name="extension_uuid" value="<?php echo htmlspecialchars($extension['extension_uuid'] ?? '', ENT_QUOTES, 'UTF-8'); ?>" />
+    <input type="hidden" id="rename-group-uuid" name="group" value="<?php echo htmlspecialchars($_GET['group'] ?? '', ENT_QUOTES, 'UTF-8'); ?>" />
     <div id='modal-rename-group' class='modal-window'>
         <div>
             <span title="" class='modal-close' onclick="modal_close(); ">&times</span>
-            <span class='modal-message'>New name: <input type="text" name="name" class="form-control"
-                    placeholder="My besties" /></span>
+            <span class='modal-message'>New name: <input type="text" id="rename-group-name" name="name" class="form-control"
+                    placeholder="My besties" value="" /></span>
             <span class='modal-actions'>
                 <button type='button' alt='Cancel' title='Cancel' onclick='modal_close();' class='btn btn-default'><span
                         class='fas fa-times fa-fw'></span><span class='button-label never pad'>Cancel</span></button>

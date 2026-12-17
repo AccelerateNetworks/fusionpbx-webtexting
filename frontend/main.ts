@@ -5,7 +5,7 @@ import { calculateCPIMThreadID, RunSIPConnection } from "./lib/SIP";
 import WebTextingContainer from "./components/WebTextingContainer/WebTextingContainer.vue";
 import { BackfillMessages } from "./lib/backfill";
 import { backfillFromTimestamp } from "./lib/backfillFromTimestamp";
-import { emitter, MessageData, addMessage } from "./lib/global";
+import { emitter, MessageData, addMessage, state } from "./lib/global";
 import { sendMessage } from "./lib/sendMessage";
 import {
   updateLastSeen,
@@ -92,13 +92,28 @@ export const initializeWebTextingContainer =
     }
     app.use(router);
     app.mount("#TEST_DIV_FOR_TESTING_WEBTEXTING");
+
+    // Keep relative sidebar timestamps ticking cleanly inside Vue (#83)
+    setInterval(() => {
+      state.nowTick = Date.now();
+    }, 30000);
+
+    const notifyResume = () => {
+      state.nowTick = Date.now();
+      emitter.emit("document-unhidden");
+    };
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden) {
-        console.log(opts.extensionUUID);
-        console.log("document unhidden");
-        emitter.emit("document-unhidden");
-        //emitter.emit("backfill-previews-requested");
+        notifyResume();
       }
+    });
+    window.addEventListener("pageshow", (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        notifyResume();
+      }
+    });
+    window.addEventListener("online", () => {
+      notifyResume();
     });
 
     RunSIPConnection(
@@ -163,9 +178,12 @@ export const initializeWebTextingContainer =
           addMessage(message.to, sendMessageQuery);
         }
         emitter.emit('message-success', sendMessageQuery);
+        if (router.currentRoute.value.path === '/createthread.php' && sendMessageQuery.to) {
+          router.push(`/thread.php?extension_uuid=${opts.extensionUUID}&number=${encodeURIComponent(sendMessageQuery.to)}`);
+        }
       }
       else {
-        //console.log('message failed to send');
+        sendMessageQuery.delivered = false;
         if (message.cpim && (message.cpim.headers['Group-UUID'] || message.cpim.headers['group-uuid'])) {
           const cpimThreadID = calculateCPIMThreadID(message.cpim, message.direction, message.to, message.from);
           addMessage(cpimThreadID, sendMessageQuery);
@@ -173,7 +191,13 @@ export const initializeWebTextingContainer =
         else {
           addMessage(message.to, sendMessageQuery);
         }
-        emitter.emit('message-failed', sendMessageQuery);
+        emitter.emit('message-failed', {
+          ...sendMessageQuery,
+          statusCode: sendMessageResponse?.statusCode ?? 500,
+          ReasonPhrase: sendMessageResponse?.ReasonPhrase ?? 'Failed to send message',
+          error: sendMessageResponse?.error ?? 'Message could not be delivered.',
+          type: 'Error',
+        });
       }
 
     });

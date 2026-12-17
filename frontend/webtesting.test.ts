@@ -1,8 +1,421 @@
-import { expect, test } from 'vitest';
-import { sendMessage } from './lib/sendMessage';
+import { describe, expect, test, beforeEach, vi } from 'vitest';
+import moment from 'moment';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 
+import {
+    normalizeSearchQuery,
+    previewMatchesFilter,
+    normalizeOutboundNumber,
+} from './lib/phoneSearch';
+import {
+    parseUtcTimestamp,
+    toIsoUtcTimestamp,
+    formatPreviewTimestamp,
+    compareTimestampsDesc,
+} from './lib/timestamps';
+import {
+    DRAFT_MIN_LENGTH,
+    draftStorageKey,
+    saveDraft,
+    loadDraft,
+    clearDraft,
+    resetInMemoryDraftsForTests,
+    StorageLike,
+} from './lib/drafts';
+import { buildPreviews, searchPreviews } from './lib/backfillPreviews';
+import { insertMessageInHistory } from './lib/backfill';
+import { backfillFromTimestamp } from './lib/backfillFromTimestamp';
+import { emitter, state } from './lib/global';
 
+class MockStorage implements StorageLike {
+    private data = new Map<string, string>();
+    getItem(key: string): string | null {
+        return this.data.has(key) ? this.data.get(key)! : null;
+    }
+    setItem(key: string, value: string): void {
+        this.data.set(key, value);
+    }
+    removeItem(key: string): void {
+        this.data.delete(key);
+    }
+}
 
-test('adds 1 + 2 to equal 3', () => {
-    expect(1 + 2).toBe(3)
-})
+describe('#103 Search query normalization & preview filtering', () => {
+    test('strips non-numeric formatting from phone-like queries', () => {
+        expect(normalizeSearchQuery('(206) 858-8757')).toBe('2068588757');
+        expect(normalizeSearchQuery('+1 (206) 858-8757')).toBe('12068588757');
+        expect(normalizeSearchQuery('206-858-8757')).toBe('2068588757');
+        expect(normalizeSearchQuery('206.858.8757')).toBe('2068588757');
+        expect(normalizeSearchQuery('  1-800-555-0199  ')).toBe('18005550199');
+    });
+
+    test('preserves contact and group name queries untouched (trimmed)', () => {
+        expect(normalizeSearchQuery('  John Smith  ')).toBe('John Smith');
+        expect(normalizeSearchQuery("Bob's Pizza")).toBe("Bob's Pizza");
+        expect(normalizeSearchQuery('Acme (Seattle)')).toBe('Acme (Seattle)');
+        expect(normalizeSearchQuery('   ')).toBe('');
+    });
+
+    test('matches formatted phone input against stored 11-digit wire keys & contact names', () => {
+        const preview = {
+            displayName: 'Alice Jones',
+            remoteNumber: '12068588757',
+        };
+        expect(previewMatchesFilter('12068588757', preview, '(206) 858-8757')).toBe(true);
+        expect(previewMatchesFilter('12068588757', preview, '+1 206-858-8757')).toBe(true);
+        expect(previewMatchesFilter('12068588757', preview, 'alice')).toBe(true);
+        expect(previewMatchesFilter('12068588757', preview, '(425) 999-0000')).toBe(false);
+    });
+
+    test('matches group member names, skips group UUID digit false positives, and rejects null previews', () => {
+        const groupPreview = {
+            displayName: 'Ops Team',
+            groupMembers: ['Me', 'Dan Ryan', '14255550100'],
+        };
+        expect(previewMatchesFilter('group-2065-uuid-1', groupPreview, 'dan')).toBe(true);
+        expect(previewMatchesFilter('group-2065-uuid-1', groupPreview, 'ops')).toBe(true);
+        // Searching digits that happen to occur in a group UUID must NOT match an unrelated group
+        expect(previewMatchesFilter('group-2065-uuid-1', groupPreview, '2065')).toBe(false);
+        expect(previewMatchesFilter('bad-key', null, 'anything')).toBe(false);
+        expect(previewMatchesFilter('bad-key', { displayName: null }, 'anything')).toBe(false);
+    });
+
+    test('strips iOS Contacts invisible bidi characters and Unicode hyphens in search & outbound numbers', () => {
+        expect(normalizeSearchQuery('\u202A+1 (206)\u00A0858\u20118757\u202C')).toBe('12068588757');
+        expect(normalizeOutboundNumber('\u202A+1 (206)\u00A0858\u20118757\u202C')).toBe('12068588757');
+    });
+});
+
+describe('#102 Search not-found never infinitely loads', () => {
+    beforeEach(() => {
+        state.previews.clear();
+    });
+
+    test('buildPreviews safely handles null, undefined, and empty arrays and always emits previews-done-loading', () => {
+        const doneSpy = vi.fn();
+        emitter.on('previews-done-loading', doneSpy);
+        try {
+            buildPreviews(null);
+            buildPreviews(undefined);
+            buildPreviews([]);
+            expect(doneSpy).toHaveBeenCalledTimes(3);
+        } finally {
+            emitter.off('previews-done-loading', doneSpy);
+        }
+    });
+
+    test('searchPreviews emits previews-done-loading when server returns [] or null (not found)', async () => {
+        const doneSpy = vi.fn();
+        const loadingSpy = vi.fn();
+        emitter.on('previews-loading', loadingSpy);
+        emitter.on('previews-done-loading', doneSpy);
+
+        const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+            ok: true,
+            json: async () => [],
+        } as unknown as Response);
+
+        try {
+            await searchPreviews('(206) 555-9999', 'ext-123');
+            expect(fetchSpy).toHaveBeenCalledTimes(1);
+            const calledUrl = String(fetchSpy.mock.calls[0][0]);
+            expect(calledUrl).toContain('query_string=2065559999');
+            expect(calledUrl).toContain('extension_uuid=ext-123');
+            expect(loadingSpy).toHaveBeenCalledTimes(1);
+            expect(doneSpy).toHaveBeenCalledTimes(1);
+        } finally {
+            emitter.off('previews-loading', loadingSpy);
+            emitter.off('previews-done-loading', doneSpy);
+            fetchSpy.mockRestore();
+        }
+    });
+
+    test('searchPreviews emits previews-done-loading even when fetch rejects', async () => {
+        const doneSpy = vi.fn();
+        emitter.on('previews-done-loading', doneSpy);
+        const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(new Error('network down'));
+
+        try {
+            await searchPreviews('9998887777', 'ext-123');
+            expect(doneSpy).toHaveBeenCalledTimes(1);
+        } finally {
+            emitter.off('previews-done-loading', doneSpy);
+            fetchSpy.mockRestore();
+        }
+    });
+});
+
+describe('#83 Timestamps never render "Invalid date" and show "now" under 60s', () => {
+    const baseNow = Date.UTC(2026, 11, 17, 18, 0, 0);
+
+    test('parses ISO, Postgres UTC, RFC2822, Date, and Moment inputs cleanly', () => {
+        expect(parseUtcTimestamp('2026-12-17T17:59:30.000Z')?.valueOf()).toBe(baseNow - 30_000);
+        expect(parseUtcTimestamp('2026-12-17 17:59:30')?.valueOf()).toBe(baseNow - 30_000);
+        expect(parseUtcTimestamp('2026-12-17 17:59:30.123456+00')?.valueOf()).toBe(baseNow - 30_000 + 123);
+        expect(parseUtcTimestamp(moment.utc(baseNow - 30_000))?.valueOf()).toBe(baseNow - 30_000);
+        expect(parseUtcTimestamp(moment.utc(baseNow - 30_000).toString())?.valueOf()).toBe(baseNow - 30_000);
+        expect(parseUtcTimestamp(null)).toBeNull();
+        expect(parseUtcTimestamp('')).toBeNull();
+        expect(parseUtcTimestamp('not-a-date')).toBeNull();
+    });
+
+    test('formats recent and future timestamps as "now" and never returns "Invalid date"', () => {
+        expect(formatPreviewTimestamp('2026-12-17T17:59:30Z', baseNow)).toBe('now');
+        expect(formatPreviewTimestamp('2026-12-17T18:00:05Z', baseNow)).toBe('now');
+        expect(formatPreviewTimestamp('2026-12-17T18:05:00Z', baseNow)).toBe('now');
+        expect(formatPreviewTimestamp('2026-12-17T17:55:00Z', baseNow)).toBe('5 minutes ago');
+        expect(formatPreviewTimestamp('2026-12-17T17:00:00Z', baseNow)).toBe('an hour ago');
+        expect(formatPreviewTimestamp('Invalid date', baseNow)).toBe('');
+        expect(formatPreviewTimestamp(undefined, baseNow)).toBe('');
+        expect(formatPreviewTimestamp(null, baseNow)).toBe('');
+    });
+
+    test('toIsoUtcTimestamp always yields canonical ISO UTC string', () => {
+        expect(toIsoUtcTimestamp(moment.utc(baseNow))).toBe('2026-12-17T18:00:00.000Z');
+        expect(toIsoUtcTimestamp('not-valid', baseNow)).toBe('2026-12-17T18:00:00.000Z');
+    });
+
+    test('compareTimestampsDesc sorts newest-first and puts invalid timestamps last', () => {
+        const list = ['not-a-date', '2026-12-17 17:00:00', '2026-12-17T18:00:00Z', null];
+        list.sort((a, b) => compareTimestampsDesc(a, b));
+        expect(list[0]).toBe('2026-12-17T18:00:00Z');
+        expect(list[1]).toBe('2026-12-17 17:00:00');
+    });
+});
+
+describe('#81 Per-conversation draft auto-save (> 5 chars)', () => {
+    let storage: MockStorage;
+
+    beforeEach(() => {
+        storage = new MockStorage();
+        resetInMemoryDraftsForTests();
+    });
+
+    test('only saves drafts strictly longer than 5 characters', () => {
+        expect(DRAFT_MIN_LENGTH).toBe(5);
+        expect(saveDraft('ext-1', '12065551212', 'hello', storage)).toBe(false);
+        expect(loadDraft('ext-1', '12065551212', storage)).toBe('');
+
+        expect(saveDraft('ext-1', '12065551212', 'hello!', storage)).toBe(true);
+        expect(loadDraft('ext-1', '12065551212', storage)).toBe('hello!');
+    });
+
+    test('isolates drafts per extension and per conversation and clears on send', () => {
+        saveDraft('ext-1', '12065551212', 'Draft for Alice', storage);
+        saveDraft('ext-1', '14255550100', 'Draft for Bob', storage);
+        saveDraft('ext-2', '12065551212', 'Draft on ext 2', storage);
+
+        expect(loadDraft('ext-1', '12065551212', storage)).toBe('Draft for Alice');
+        expect(loadDraft('ext-1', '14255550100', storage)).toBe('Draft for Bob');
+        expect(loadDraft('ext-2', '12065551212', storage)).toBe('Draft on ext 2');
+
+        clearDraft('ext-1', '12065551212', storage);
+        expect(loadDraft('ext-1', '12065551212', storage)).toBe('');
+        expect(loadDraft('ext-1', '14255550100', storage)).toBe('Draft for Bob');
+        expect(draftStorageKey('ext-1', '12065551212')).toBe('webtexting:draft:ext-1:12065551212');
+    });
+
+    test('clears draft when user edits text down to <= 5 chars or whitespace', () => {
+        saveDraft('ext-1', '12065551212', 'Working on reply', storage);
+        expect(loadDraft('ext-1', '12065551212', storage)).toBe('Working on reply');
+
+        saveDraft('ext-1', '12065551212', 'short', storage);
+        expect(loadDraft('ext-1', '12065551212', storage)).toBe('');
+
+        saveDraft('ext-1', '12065551212', '        ', storage);
+        expect(loadDraft('ext-1', '12065551212', storage)).toBe('');
+    });
+});
+
+describe('#65 Outbound number & shortcode validation', () => {
+    test('permits 5- and 6-digit short codes and rejects +shortcodes', () => {
+        expect(normalizeOutboundNumber('22000')).toBe('22000');
+        expect(normalizeOutboundNumber('741741')).toBe('741741');
+        expect(normalizeOutboundNumber(' 741741 ')).toBe('741741');
+        expect(normalizeOutboundNumber('+741741')).toBeNull();
+        expect(normalizeOutboundNumber('1234')).toBeNull();
+        expect(normalizeOutboundNumber('1234567')).toBeNull();
+    });
+
+    test('normalizes 10- and 11-digit NANP numbers cleanly and rejects malformed inputs', () => {
+        expect(normalizeOutboundNumber('2065551212')).toBe('12065551212');
+        expect(normalizeOutboundNumber('(206) 555-1212')).toBe('12065551212');
+        expect(normalizeOutboundNumber('+1 (206) 555-1212')).toBe('12065551212');
+        expect(normalizeOutboundNumber('12065551212')).toBe('12065551212');
+        expect(normalizeOutboundNumber('+2065551212')).toBeNull();
+        expect(normalizeOutboundNumber('120655512123')).toBeNull();
+        expect(normalizeOutboundNumber('1e5')).toBeNull();
+        expect(normalizeOutboundNumber('')).toBeNull();
+    });
+});
+
+describe('#91 & #93 Tab suspend/resume message backfill & deduplication', () => {
+    beforeEach(() => {
+        for (const key of Object.keys(state.conversations)) {
+            delete state.conversations[key];
+        }
+        state.previews.clear();
+    });
+
+    test('insertMessageInHistory deduplicates by message id and maintains chronological order', () => {
+        const m1 = {
+            direction: 'incoming',
+            contentType: 'text/plain',
+            timestamp: moment.utc('2026-12-17T18:00:00Z'),
+            id: 'msg-1',
+            from: '12065551212',
+            to: '14255550199',
+            body: 'First',
+        };
+        const m2 = {
+            direction: 'incoming',
+            contentType: 'text/plain',
+            timestamp: moment.utc('2026-12-17T18:01:00Z'),
+            id: 'msg-2',
+            from: '12065551212',
+            to: '14255550199',
+            body: 'Second',
+        };
+
+        expect(insertMessageInHistory('12065551212', m2)).toBe(true);
+        expect(insertMessageInHistory('12065551212', m1)).toBe(true);
+        expect(insertMessageInHistory('12065551212', { ...m1, delivered: true })).toBe(false);
+
+        expect(state.conversations['12065551212']).toHaveLength(2);
+        expect(state.conversations['12065551212'][0].id).toBe('msg-1');
+        expect(state.conversations['12065551212'][1].id).toBe('msg-2');
+    });
+
+    test('backfillFromTimestamp emits update-last-message oldest-to-newest so sidebar shows newest message (M2)', async () => {
+        const emittedBodies: string[] = [];
+        const onUpdate = (msg: any) => emittedBodies.push(msg.body);
+        emitter.on('update-last-message', onUpdate);
+
+        // messages.php returns ORDER BY start_stamp DESC (newest first)
+        const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+            ok: true,
+            json: async () => ({
+                messages: [
+                    {
+                        content_type: 'text/plain',
+                        direction: 'incoming',
+                        from_number: '12065551212',
+                        to_number: '14255550199',
+                        message: 'Newest message',
+                        start_stamp: '2026-12-17 18:06:00',
+                        message_uuid: 'msg-newest',
+                        delivered: true,
+                    },
+                    {
+                        content_type: 'text/plain',
+                        direction: 'incoming',
+                        from_number: '12065551212',
+                        to_number: '14255550199',
+                        message: 'Older message',
+                        start_stamp: '2026-12-17 18:05:00',
+                        message_uuid: 'msg-older',
+                        delivered: true,
+                    },
+                ],
+            }),
+        } as unknown as Response);
+
+        try {
+            await backfillFromTimestamp('ext-1', '2026-12-17T18:00:00Z', '12065551212');
+            expect(emittedBodies).toEqual(['Older message', 'Newest message']);
+            expect(state.conversations['12065551212'].map((m) => m.id)).toEqual(['msg-older', 'msg-newest']);
+        } finally {
+            emitter.off('update-last-message', onUpdate);
+            fetchSpy.mockRestore();
+        }
+    });
+
+    test('backfillFromTimestamp resets and reloads scoped conversation when 30-message cap is saturated (M3)', async () => {
+        insertMessageInHistory('12065551212', {
+            direction: 'incoming',
+            contentType: 'text/plain',
+            timestamp: moment.utc('2026-12-17T17:00:00Z'),
+            id: 'stale-old-msg',
+            from: '12065551212',
+            to: '14255550199',
+            body: 'Stale pre-suspend message',
+        });
+
+        const thirtyMsgs = Array.from({ length: 30 }, (_, idx) => ({
+            content_type: 'text/plain',
+            direction: 'incoming',
+            from_number: '12065551212',
+            to_number: '14255550199',
+            message: `Burst ${idx}`,
+            start_stamp: `2026-12-17 18:${String(59 - idx).padStart(2, '0')}:00`,
+            message_uuid: `burst-${idx}`,
+            delivered: true,
+        }));
+
+        const fetchSpy = vi
+            .spyOn(globalThis, 'fetch')
+            // 1st call: saturated younger_than response (30 items)
+            .mockResolvedValueOnce({
+                ok: true,
+                json: async () => ({ messages: thirtyMsgs }),
+            } as unknown as Response)
+            // 2nd call: clean BackfillMessages reload
+            .mockResolvedValueOnce({
+                ok: true,
+                json: async () => ({ messages: thirtyMsgs.slice(0, 2) }),
+            } as unknown as Response);
+
+        try {
+            await backfillFromTimestamp('ext-1', '2026-12-17T17:00:00Z', '12065551212');
+            expect(fetchSpy).toHaveBeenCalledTimes(2);
+            expect(state.conversations['12065551212'].some((m) => m.id === 'stale-old-msg')).toBe(false);
+            expect(state.conversations['12065551212']).toHaveLength(2);
+        } finally {
+            fetchSpy.mockRestore();
+        }
+    });
+
+    test('#85 Conversation.vue only syncs UUID in beforeUpdate and prefills name only in openRenameGroupModal (M1)', () => {
+        const repoRoot = resolve(__dirname, '..');
+        const convoSrc = readFileSync(resolve(repoRoot, 'frontend/components/conversation/Conversation.vue'), 'utf8');
+        expect(convoSrc).toContain('syncRenameGroupUuid()');
+        const beforeUpdateMatch = convoSrc.match(/beforeUpdate\(\)\s*\{([\s\S]*?)\n\s*\},/);
+        expect(beforeUpdateMatch).not.toBeNull();
+        expect(beforeUpdateMatch![1]).toContain('syncRenameGroupUuid()');
+        expect(beforeUpdateMatch![1]).not.toContain('openRenameGroupModal');
+        expect(beforeUpdateMatch![1]).not.toContain('getCurrentGroupName');
+    });
+});
+
+describe('#80, #71, #85 Template & asset regression guards', () => {
+    const repoRoot = resolve(__dirname, '..');
+
+    test('#80 Message.vue preserves line breaks via white-space: pre-wrap', () => {
+        const src = readFileSync(resolve(repoRoot, 'frontend/components/message/Message.vue'), 'utf8');
+        expect(src).toMatch(/\.message-body\s*\{[^}]*white-space:\s*pre-wrap;/s);
+    });
+
+    test('#71 ThreadList.vue syncs notification bell state on mount and webtexting.js exposes syncNotificationButtonState', () => {
+        const threadListSrc = readFileSync(resolve(repoRoot, 'frontend/components/ThreadList/ThreadList.vue'), 'utf8');
+        const webtextingJs = readFileSync(resolve(repoRoot, 'webtexting.js'), 'utf8');
+        expect(threadListSrc).toContain('syncNotificationButtonState');
+        expect(webtextingJs).toContain('window.syncNotificationButtonState');
+        expect(webtextingJs).toContain('window.__webtextingNotificationState');
+    });
+
+    test('#85 Conversation.vue populates the active group name in the rename modal and threadlist.php no longer injects stale $group', () => {
+        const convoSrc = readFileSync(resolve(repoRoot, 'frontend/components/conversation/Conversation.vue'), 'utf8');
+        const threadlistPhp = readFileSync(resolve(repoRoot, 'threadlist.php'), 'utf8');
+        expect(convoSrc).toContain('openRenameGroupModal');
+        expect(convoSrc).toContain('rename-group-name');
+        expect(threadlistPhp).toContain('id="rename-group-name"');
+        expect(threadlistPhp).not.toContain("echo $group['name']");
+    });
+
+    test('#102 ThreadList.vue gates spinner with v-if="!loaded" and renders not-found empty state', () => {
+        const threadListSrc = readFileSync(resolve(repoRoot, 'frontend/components/ThreadList/ThreadList.vue'), 'utf8');
+        expect(threadListSrc).toContain('v-if="!loaded" class="load-animation-container"');
+        expect(threadListSrc).toContain('v-if="showNotFound"');
+    });
+});

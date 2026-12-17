@@ -6,6 +6,8 @@ import TemplateDropUpItem from "../TemplateDropUp/TemplateDropUpItem.vue";
 import TemplateDropUpProps from "../TemplateDropUp/TemplateDropUpItem.vue";
 import moment from "moment";
 import {v4 as uuidv4} from 'uuid';
+import { normalizeOutboundNumber } from "../../lib/phoneSearch";
+import { saveDraft, loadDraft, clearDraft } from "../../lib/drafts";
 
 type PendingAttachment = {
   file: File;
@@ -47,13 +49,48 @@ export default {
     pendingAttachments: PendingAttachment[];
     state: GlobalState;
     templates: Array<Object>;
+    _windowClickHandler: ((event: MouseEvent) => void) | null;
+    _handlers: Record<string, any>;
+    _switchingConversation: boolean;
   } {
     return {
       enteredText: "",
       pendingAttachments: [],
       state: state,
       templates: [],
+      _windowClickHandler: null,
+      _handlers: {},
+      _switchingConversation: false,
     };
+  },
+  computed: {
+    draftConversationKey(): string {
+      if (this.location !== "Conversation") {
+        return "";
+      }
+      return this.groupUUID || this.remoteNumber || "";
+    },
+    effectiveExtensionUUID(): string {
+      return this.extensionUUID || (this.$route?.query?.extension_uuid as string) || "";
+    },
+  },
+  watch: {
+    draftConversationKey(newKey: string, oldKey: string) {
+      if (oldKey) {
+        saveDraft(this.effectiveExtensionUUID, oldKey, this.enteredText);
+      }
+      this._switchingConversation = true;
+      this.enteredText = newKey ? loadDraft(this.effectiveExtensionUUID, newKey) : "";
+      this.$nextTick(() => {
+        this._switchingConversation = false;
+      });
+    },
+    enteredText(newVal: string) {
+      if (this._switchingConversation || !this.draftConversationKey) {
+        return;
+      }
+      saveDraft(this.effectiveExtensionUUID, this.draftConversationKey, newVal);
+    },
   },
   name: "SendBox",
   components: { TemplateDropUpItem },
@@ -97,39 +134,30 @@ export default {
         Math.random() * (maxFloored - minCeiled + 1) + minCeiled
       ); // The maximum is inclusive and the minimum is inclusive
     },
-    getMessageData(): MessageData {
+    getMessageData(targetTo?: string): MessageData {
       return {
         direction: "outgoing",
         contentType: "text/plain",
-        timestamp: moment(new Date()),
+        timestamp: moment.utc(),
         id: uuidv4(),
         from: this.ownNumber,
-        to: this.remoteNumber || this.ownNumber, // remoteNumber is null for groups but we still need a To field, so set it to our own number and strip it out server side
+        to: targetTo || this.remoteNumber || this.ownNumber, // remoteNumber is null for groups but we still need a To field, so set it to our own number and strip it out server side
       };
     },
     /* 
         Hit the send button on this Sendbox component 
         => Sendbox.send (below) 
-        => SIP.ts outbound-message 
-        => SIP.ts RunSIPConnection 
-        => ?magic? 
-        => 
+        => main.ts outbound-message 
+        => sendMessage.ts -> outbound-hook.php
         */
     async send() {
       console.log("[Sendbox.send] Send button hit. Validating and sending message...");
-      //we need to fail  phone numbers that are not 11 digits long
       if (this.location === "Conversation") {
-        const phoneString = this.remoteNumber;
-        if (
-          (this.remoteNumber &&
-            (phoneString.length === 11 ||
-              phoneString.length === 5 ||
-              phoneString.length === 6)) ||
-          this.groupUUID
-        ) {
-          console.log(this.enteredText);
+        const normalizedTo = this.groupUUID ? null : normalizeOutboundNumber(this.remoteNumber);
+        if (normalizedTo || this.groupUUID) {
+          const textToSend = this.enteredText.trim();
           if (
-            this.enteredText.length == 0 &&
+            textToSend.length == 0 &&
             this.pendingAttachments.length == 0
           ) {
             this.$refs.textbox.focus();
@@ -140,55 +168,50 @@ export default {
             const attachment = this.pendingAttachments.shift();
             await attachment.upload;
 
-            //console.log("[Sendbox] sending attachment:", attachment);
             const cpim = new CPIM(attachment.uploadedURL, attachment.file.type);
             if (this.groupUUID) {
               cpim.headers["Group-UUID"] = this.groupUUID;
             }
             cpim.previewURL = attachment.previewURL;
 
-            let message = this.getMessageData();
+            let message = this.getMessageData(normalizedTo || undefined);
             message.cpim = cpim;
-            //console.log('emitting message', message);
             emitter.emit("outbound-message", message);
           }
 
-          if (this.enteredText.length > 0) {
-            let message = this.getMessageData();
+          if (textToSend.length > 0) {
+            let message = this.getMessageData(normalizedTo || undefined);
             console.log("the message is ", message);
             if (this.groupUUID) {
-              const url = await uploadText(this.enteredText);
+              const url = await uploadText(textToSend);
               const cpim = new CPIM(url, "text/plain");
-              cpim.bodyText = this.enteredText;
+              cpim.bodyText = textToSend;
               if (this.groupUUID) {
                 cpim.headers["Group-UUID"] = this.groupUUID;
               }
-              //console.log("outgoing cpim", cpim);
               message.contentType = "message/cpim";
               message.cpim = cpim;
               message.body = cpim.serialize();
             } else {
               message.contentType = "text/plain";
-              message.body = this.enteredText;
+              message.body = textToSend;
             }
             console.log('emitting message', message);
             emitter.emit("outbound-message", message);
 
             this.enteredText = "";
+            if (this.draftConversationKey) {
+              clearDraft(this.effectiveExtensionUUID, this.draftConversationKey);
+            }
           }
         } else {
           let errorString =
-            "Outbound number is invalid, not enough digits or invalid groupUUID. \n";
-          if (
-            this.remoteNumber.toString().length != 11 &&
-            this.remoteNumber.toString().length != 6 &&
-            this.remoteNumber.toString().length != 5
-          ) {
+            "Outbound number is invalid. Enter a 10/11-digit US/Canada number or a 5–6 digit short code.\n";
+          if (this.remoteNumber) {
             errorString += `Outbound Number: ${this.remoteNumber}`;
           } else {
             errorString += `GroupUUID: ${this.groupUUID}`;
           }
-
           alert(errorString);
         }
       } else {
@@ -197,17 +220,11 @@ export default {
     },
      
     async sendNewMessage() {
-      const phoneString = this.remoteNumber;
-      if (
-        (validNumber(this.remoteNumber) &&
-          (phoneString.length === 11 ||
-            phoneString.length === 5 ||
-            phoneString.length === 6)) ||
-        this.groupUUID
-      ) {
-        //console.log(this.enteredText);
+      const normalizedTo = this.groupUUID ? null : normalizeOutboundNumber(this.remoteNumber);
+      if (normalizedTo || this.groupUUID) {
+        const textToSend = this.enteredText.trim();
         if (
-          this.enteredText.length == 0 &&
+          textToSend.length == 0 &&
           this.pendingAttachments.length == 0
         ) {
           this.$refs.textbox.focus();
@@ -218,43 +235,34 @@ export default {
         }
         this.pendingAttachments = [];
 
-        if (this.enteredText.length > 0) {
-          let message = this.getMessageData();
+        if (textToSend.length > 0) {
+          let message = this.getMessageData(normalizedTo || undefined);
           if (this.groupUUID) {
-            const url = await uploadText(this.enteredText);
+            const url = await uploadText(textToSend);
             const cpim = new CPIM(url, "text/plain");
-            cpim.bodyText = this.enteredText;
+            cpim.bodyText = textToSend;
             cpim.headers["Group-UUID"] = this.groupUUID;   
             message.contentType = "message/cpim";
             message.cpim = cpim;
             message.body = cpim.serialize();
           } else {
             message.contentType = "text/plain";
-            message.body = this.enteredText;
+            message.body = textToSend;
           }
           if (this.extensionUUID) {
             message.extensionUUID = this.extensionUUID;
           }
           console.log('emitting message', message);
           emitter.emit("outbound-message", message);
-          setTimeout(
-            () => console.log("[Sendbox.sendnewMessage] duplicate send prevention timeout"),500);
           this.enteredText = "";
         }
       } else {
         let errorString =
-          "Outbound number is invalid, not enough digits or invalid groupUUID. \n";
-        if (
-          this.remoteNumber.toString().length != 11 &&
-          this.remoteNumber.toString().length != 5 &&
-          this.remoteNumber.toString().length != 6
-        ) {
+          "Outbound number is invalid. Enter a 10/11-digit US/Canada number or a 5–6 digit short code.\n";
+        if (this.remoteNumber) {
           errorString += `Outbound Number: ${this.remoteNumber}`;
         } else {
           errorString += `GroupUUID: ${this.groupUUID}`;
-        }
-        if(!validNumber(this.remoteNumber)){
-          errorString = `Outbound Number has non-numeric characters ${this.remoteNumber}`;
         }
         alert(errorString);
       }
@@ -393,33 +401,59 @@ export default {
     },
   },
   mounted() {
+    if (this.draftConversationKey) {
+      this._switchingConversation = true;
+      this.enteredText = loadDraft(this.effectiveExtensionUUID, this.draftConversationKey);
+      this.$nextTick(() => {
+        this._switchingConversation = false;
+      });
+    }
+
     // Close the dropdown if the user clicks outside of it
-    window.onclick = function (event) {
-      if (!event.target.matches(".dropbtn")) {
-        var dropdowns = document.getElementsByClassName(
+    this._windowClickHandler = (event: MouseEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (target && !target.matches(".dropbtn")) {
+        const dropdowns = document.getElementsByClassName(
           "dropdown-content-menu"
         );
-        var i;
-        for (i = 0; i < dropdowns.length; i++) {
-          var openDropdown = dropdowns[i];
+        for (let i = 0; i < dropdowns.length; i++) {
+          const openDropdown = dropdowns[i];
           if (openDropdown.classList.contains("show")) {
             openDropdown.classList.remove("show");
           }
         }
       }
     };
-    emitter.on("dropup-selection-recieved", (payload: String) => {
-      //console.log("[Sendbox] Selection Recieved. You selected: " + payload);
+    window.addEventListener("click", this._windowClickHandler);
+
+    const onDropup = (payload: string) => {
       this.enteredText = payload;
-    });
-    emitter.on(
-      "backfill-template-complete",
-      (payload: Array<TemplateDropUpProps>) => {
-        if (payload.length > 0) {
-          this.templates = payload;
-        }
+    };
+    const onTemplates = (payload: Array<TemplateDropUpProps>) => {
+      if (payload.length > 0) {
+        this.templates = payload;
       }
-    );
+    };
+    this._handlers = {
+      "dropup-selection-recieved": onDropup,
+      "backfill-template-complete": onTemplates,
+    };
+    for (const [evt, fn] of Object.entries(this._handlers)) {
+      emitter.on(evt, fn);
+    }
+  },
+  beforeUnmount() {
+    if (this.draftConversationKey) {
+      saveDraft(this.effectiveExtensionUUID, this.draftConversationKey, this.enteredText);
+    }
+    if (this._windowClickHandler) {
+      window.removeEventListener("click", this._windowClickHandler);
+      this._windowClickHandler = null;
+    }
+    for (const [evt, fn] of Object.entries(this._handlers)) {
+      emitter.off(evt, fn);
+    }
+    this._handlers = {};
   },
 };
 </script>
@@ -455,7 +489,7 @@ export default {
         class="textentry text-break"
         autofocus="true"
         @keypress="keypress"
-        v-model.trim="enteredText"
+        v-model="enteredText"
         ref="textbox"
         v-on:paste="onPaste"
         name="text-message-entry-box"
@@ -481,7 +515,7 @@ export default {
         />
         <button
           class="btn btn-send"
-          :disabled="(pendingAttachments.length == 0 && enteredText.length == 0)"    
+          :disabled="(pendingAttachments.length == 0 && enteredText.trim().length == 0)"    
           v-on:click="send"
         >
           <span class="fas fa-paper-plane fa-fw"></span>

@@ -2,6 +2,7 @@
 import {  MessageData,emitter } from '../../lib/global';
 import type { PropType } from 'vue'
 import Moment from 'moment';
+import { parseUtcTimestamp } from '../../lib/timestamps';
 export default {
     data() {
         return {
@@ -52,8 +53,8 @@ export default {
         }
     },
     async mounted() {
-        //console.log(this.message.timestamp.toString()); 
-        this.timestampText = Moment(this.message.timestamp).local().format('MMM DD, YYYY h:mm');
+        const parsedTs = parseUtcTimestamp(this.message.timestamp);
+        this.timestampText = parsedTs ? parsedTs.local().format('MMM DD, YYYY h:mm') : '';
         if (this.message.cpim) {
             if (this.message.cpim.bodyText) {
                 this.text = this.message.cpim.bodyText;
@@ -115,10 +116,10 @@ export default {
                     <i class="fa fa-regular fa-circle pl-4 end-0 mr-0 right-0" v-else-if="this.message.delivered == undefined" aria-hidden="true" title="No Status"></i>
                     <i class="fa fa-regular fa-circle-xmark pl-4 end-0 mr-0 right-0" v-else aria-hidden="true" title="Message Failed to Send"></i>
                 </div>
-                <span class="ts" :title="this.message.timestamp.format('MMM DD, YYYY h:mm')">{{ timestampText }} </span>
+                <span class="ts" :title="timestampText">{{ timestampText }} </span>
             </div>
             <div class="text-end" v-else>
-                <span class="ts" :title="this.message.timestamp.format('MMM DD, YYYY h:mm')">{{ timestampText }} </span>
+                <span class="ts" :title="timestampText">{{ timestampText }} </span>
             </div>
             
         </div>
@@ -172,6 +173,8 @@ export default {
 .message-body {
     margin: 0;
     font-size: 1rem;
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
 }
 
 .message-body-inline-media {

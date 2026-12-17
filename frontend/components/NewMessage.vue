@@ -9,7 +9,8 @@ export default {
     data() {
         return {
             number: '',
-            extensionUUID: this.$route.query.extension_uuid
+            extensionUUID: this.$route.query.extension_uuid,
+            _touchHandlers: null as null | { el: Element; start: any; move: any; end: any },
         }
     },
     methods:{
@@ -20,33 +21,38 @@ export default {
     mounted() {
         let touchstartY = 0;
         const refreshElement = document.getElementsByClassName("thread-header")[0];
-        refreshElement.addEventListener('touchstart', (touchStartEvent:TouchEvent) => {
-            touchstartY = touchStartEvent.touches[0].clientY;
-        });
-        refreshElement.addEventListener('touchmove', (touchmove:TouchEvent) => {
-            const touchY = touchmove.touches[0].clientY;
-            const touchDiff = touchY - touchstartY;
-            let pullToRefresh = document.querySelector('.pull-to-refresh');
-            if (touchDiff > 0 && window.scrollY === 0 && pullToRefresh) {
-                pullToRefresh.classList.add('visible');
-                //e.preventDefault();
-            }
-        });
-        refreshElement.addEventListener('touchend', (touchend:TouchEvent) => {
-            //console.log("touch end")
-            let pullToRefresh = document.querySelector('.pull-to-refresh');
-           
-        if (pullToRefresh && pullToRefresh.classList.contains('visible')) {
-            pullToRefresh.classList.remove('visible');
-            location.reload();
+        if (refreshElement) {
+            const onTouchStart = (touchStartEvent: TouchEvent) => {
+                touchstartY = touchStartEvent.touches[0].clientY;
+            };
+            const onTouchMove = (touchmove: TouchEvent) => {
+                const touchY = touchmove.touches[0].clientY;
+                const touchDiff = touchY - touchstartY;
+                const pullToRefresh = document.querySelector('.pull-to-refresh');
+                if (touchDiff > 0 && window.scrollY === 0 && pullToRefresh) {
+                    pullToRefresh.classList.add('visible');
+                }
+            };
+            const onTouchEnd = () => {
+                const pullToRefresh = document.querySelector('.pull-to-refresh');
+                if (pullToRefresh && pullToRefresh.classList.contains('visible')) {
+                    pullToRefresh.classList.remove('visible');
+                    location.reload();
+                }
+            };
+            refreshElement.addEventListener('touchstart', onTouchStart);
+            refreshElement.addEventListener('touchmove', onTouchMove);
+            refreshElement.addEventListener('touchend', onTouchEnd);
+            this._touchHandlers = { el: refreshElement, start: onTouchStart, move: onTouchMove, end: onTouchEnd };
         }
-        });
     },
-    beforeDestroy() {
-        const refreshElement = document.getElementsByClassName("thread-header")[0];
-        refreshElement.removeEventListener('touchend', ontouchend );
-        refreshElement.removeEventListener('touchmove', ontouchmove );
-        refreshElement.removeEventListener('touchstart', ontouchstart );
+    beforeUnmount() {
+        if (this._touchHandlers) {
+            this._touchHandlers.el.removeEventListener('touchstart', this._touchHandlers.start);
+            this._touchHandlers.el.removeEventListener('touchmove', this._touchHandlers.move);
+            this._touchHandlers.el.removeEventListener('touchend', this._touchHandlers.end);
+            this._touchHandlers = null;
+        }
     },
 }
 
@@ -67,8 +73,8 @@ export default {
                 </div>
                 <div class="form-group pt-1">
                     <label for="new-thread-number" class='new-thread-message'>Enter Number:</label>
-                        <input class='form-control form-control-lg' type="tel" size="11" min="10000000000" max="19999999999" @paste="numberPaste" v-model="number" id="new-thread-number" name="new-thread-number" placeholder="12065551212" />
-                        <label for="new-thread-number">Outbound Number must include Country Code and Area Code.</label>
+                        <input class='form-control form-control-lg' type="tel" @paste="numberPaste" v-model="number" id="new-thread-number" name="new-thread-number" placeholder="12065551212 or 741741" />
+                        <label for="new-thread-number">Enter a 10/11-digit US/Canada number or a 5–6 digit short code.</label>
 
                     </div>
                 <SendBox :remoteNumber="number" :ownNumber="ownNumber" location="New-Message" :extensionUUID="extensionUUID"/>    

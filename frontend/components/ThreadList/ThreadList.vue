@@ -3,9 +3,8 @@ import ThreadSearch from '../ThreadSearch/ThreadSearch.vue';
 import ThreadPreview from '../ThreadPreview/ThreadPreview.vue';
 import PaginatorButton from '../PaginatorButton/PaginatorButton.vue';
 import {emitter, ThreadChangePayload, ThreadPreviewData} from '../../lib/global';
-
-
-
+import { previewMatchesFilter } from '../../lib/phoneSearch';
+import { compareTimestampsDesc } from '../../lib/timestamps';
 
 export default {
     name: 'ThreadList',
@@ -24,18 +23,23 @@ export default {
     },
     components: { ThreadPreview, ThreadSearch, PaginatorButton },
     data() {
-        return { activeThread: '',
-                    filterString: '',
-                    displaySearch: false,
-                    loaded: false,
-                    backfillPreviewAvailable: true,}
+        return {
+            activeThread: '',
+            filterString: '',
+            displaySearch: false,
+            loaded: false,
+            backfillPreviewAvailable: true,
+            _handlers: {} as Record<string, any>,
+            _touchHandlers: null as null | { el: Element; start: any; move: any; end: any },
+        };
     },
     computed: {
-        recieveEmit(threadChangeObject:ThreadChangePayload) {
-            this.activeThread = threadChangeObject.key;
-            return this.activeThread;
+        filteredPreviews(): Map<String, ThreadPreviewData> {
+            return this.filteredAndSortedPreviews();
         },
-        
+        showNotFound(): boolean {
+            return Boolean(this.loaded && this.filterString.trim().length > 0 && this.filteredPreviews.size === 0);
+        },
     },
     watch:{
         threadPreviews:{
@@ -46,7 +50,7 @@ export default {
         
     },
     async created(){
-        if (this.threadPreviews){
+        if (this.threadPreviews && this.threadPreviews.size > 0){
             this.loaded = true;
         }
         
@@ -57,88 +61,88 @@ export default {
             emitter.emit('thread-change',newThread);
         },
         filteredAndSortedPreviews() {
-            if(this.loaded && this.threadPreviews){            
-                return new Map<String,ThreadPreviewData>([...this.threadPreviews].filter(([key, value]) => {
-                    if (value == null) {
-                        console.log("key for null value ", key)
-                        return false;
-                    }
-                    else if (value.displayName == null) {
-                        console.log("key for null value.displayName", key)
-                        return false;
-                    }
-                    //or contains number fragment
-                    return (value.displayName.toLowerCase().includes(this.filterString.toLowerCase()) || key.includes(this.filterString))
-                }
-                )
-                .sort(function(a,b) {
-
-                   return Date.parse(b[1].timestamp) - Date.parse(a[1].timestamp) ;
-
-                })
+            if (this.loaded && this.threadPreviews) {
+                return new Map<String, ThreadPreviewData>(
+                    [...this.threadPreviews]
+                        .filter(([key, value]) => previewMatchesFilter(String(key), value, this.filterString))
+                        .sort((a, b) => compareTimestampsDesc(a[1]?.timestamp, b[1]?.timestamp)),
                 );
-        }
-        else{
-            return new Map<string,ThreadPreviewData>();
-        }
-    },
-
-        
-        
+            }
+            return new Map<string, ThreadPreviewData>();
+        },
     },
     mounted(){
-        
-        
-        let touchstartY:any = 0;
+        let touchstartY: any = 0;
         const refreshElement = document.getElementsByClassName("threadlist-header")[0];
-        refreshElement.addEventListener('touchstart', (e:any) => {
-            touchstartY = e.touches[0].clientY;
-        });
-        refreshElement.addEventListener('touchmove', (e:any) => {
-            const touchY = e.touches[0].clientY;
-            const touchDiff = touchY - touchstartY;
-            let pullToRefresh = document.querySelector('.pull-to-refresh');
-            if (touchDiff > 0 && window.scrollY === 0 && pullToRefresh) {
-                pullToRefresh.classList.add('visible');
-                //e.preventDefault();
-            }
-        });
-        refreshElement.addEventListener('touchend', e => {
-            let pullToRefresh = document.querySelector('.pull-to-refresh');
-           
-        if (pullToRefresh && pullToRefresh.classList.contains('visible')) {
-            pullToRefresh.classList.remove('visible');
-            location.reload();
+        if (refreshElement) {
+            const onTouchStart = (e: any) => {
+                touchstartY = e.touches[0].clientY;
+            };
+            const onTouchMove = (e: any) => {
+                const touchY = e.touches[0].clientY;
+                const touchDiff = touchY - touchstartY;
+                const pullToRefresh = document.querySelector('.pull-to-refresh');
+                if (touchDiff > 0 && window.scrollY === 0 && pullToRefresh) {
+                    pullToRefresh.classList.add('visible');
+                }
+            };
+            const onTouchEnd = () => {
+                const pullToRefresh = document.querySelector('.pull-to-refresh');
+                if (pullToRefresh && pullToRefresh.classList.contains('visible')) {
+                    pullToRefresh.classList.remove('visible');
+                    location.reload();
+                }
+            };
+            refreshElement.addEventListener('touchstart', onTouchStart);
+            refreshElement.addEventListener('touchmove', onTouchMove);
+            refreshElement.addEventListener('touchend', onTouchEnd);
+            this._touchHandlers = { el: refreshElement, start: onTouchStart, move: onTouchMove, end: onTouchEnd };
         }
-        });
-        emitter.on('thread-change', (threadChangeObject:ThreadChangePayload) => {
+
+        const onThreadChange = (threadChangeObject: ThreadChangePayload) => {
             this.activeThread = threadChangeObject.key;
-            return this.activeThread;
-        })
-        emitter.on("update-last-message", ()=>{
+        };
+        const onUpdateLastMessage = () => {
             const temp = this.activeThread;
             this.activeThread = "";
             this.activeThread = temp;
-
-        })
-        emitter.on("update-filter-string",(filterString)=>{
-            this.filterString = filterString;
-        });
-        emitter.on("previews-loading",()=> {
-            this.loaded= false;
-        })
-        emitter.on("previews-done-loading",()=>{
-            //console.log("loaded" );
-            this.loaded= null;
+        };
+        const onUpdateFilterString = (filterString: string) => {
+            this.filterString = filterString || '';
+        };
+        const onPreviewsLoading = () => {
+            this.loaded = false;
+        };
+        const onPreviewsDoneLoading = () => {
             this.loaded = true;
-        })
-            
+        };
+
+        this._handlers = {
+            'thread-change': onThreadChange,
+            'update-last-message': onUpdateLastMessage,
+            'update-filter-string': onUpdateFilterString,
+            'previews-loading': onPreviewsLoading,
+            'previews-done-loading': onPreviewsDoneLoading,
+        };
+        for (const [evt, fn] of Object.entries(this._handlers)) {
+            emitter.on(evt, fn);
+        }
+
+        // Sync notification bell icon & dataset.state when returning from MenuList (#71)
+        if (typeof window !== 'undefined' && typeof (window as any).syncNotificationButtonState === 'function') {
+            (window as any).syncNotificationButtonState();
+        }
     },
-    beforeDestroy() {
-        const refreshElement = document.getElementsByClassName("thread-header")[0];
-        refreshElement.removeEventListener('touchend', e );
-        refreshElement.removeEventListener('touchmove', e );
-        refreshElement.removeEventListener('touchestart', e );
+    beforeUnmount() {
+        if (this._touchHandlers) {
+            this._touchHandlers.el.removeEventListener('touchstart', this._touchHandlers.start);
+            this._touchHandlers.el.removeEventListener('touchmove', this._touchHandlers.move);
+            this._touchHandlers.el.removeEventListener('touchend', this._touchHandlers.end);
+            this._touchHandlers = null;
+        }
+        for (const [evt, fn] of Object.entries(this._handlers)) {
+            emitter.off(evt, fn);
+        }
     },
     
 }
@@ -169,15 +173,18 @@ export default {
         <div class='threadlist-table'>
             <div class="preview_list_container">
 
-                <div class="conditional_container"  ref="conditional_container" @scroll="onScroll">
-                    <ThreadPreview   v-for="[key,value] in filteredAndSortedPreviews()" :key="key"
+                <div class="conditional_container"  ref="conditional_container">
+                    <ThreadPreview v-for="[key,value] in filteredPreviews" :key="key"
                     v-bind="value" :activeThread="this.activeThread"  />
                     
                 </div>
-                <div  class="load-animation-container" >
+                <div v-if="showNotFound" class="search-not-found" role="status">
+                    No conversations found for "{{ filterString }}"
+                </div>
+                <div v-if="!loaded" class="load-animation-container" >
                     <img src="../../../loading-spinner.svg" alt="loading animation" width="75" height="75"/>
                 </div>
-                <PaginatorButton/>
+                <PaginatorButton v-show="!filterString.trim()" />
             </div>
         </div>
         <div class="link-container-container">
@@ -295,6 +302,12 @@ export default {
     display: flex;
     justify-content: center;
     align-items: center;
+}
+.search-not-found{
+    padding: 1.5rem 1rem;
+    text-align: center;
+    color: #666;
+    font-size: 0.95rem;
 }
 
 

@@ -2,11 +2,27 @@
  * webtexting.js: mostly used for subscribing to webpush notifications
  */
 
-// update displayed relative time in all class='timestamp' elements every 5 seconds
+// update displayed relative time in legacy class='timestamp' elements every 5 seconds
+// (skip Vue-managed preview timestamps which update reactively via state.nowTick)
 function updateTimestamps() {
+    if (typeof moment === 'undefined') {
+        return;
+    }
     document.querySelectorAll('.timestamp').forEach((e) => {
-        e.textContent = moment.utc(e.dataset.timestamp).fromNow();
-    })
+        if (e.closest('.thread-preview-container')) {
+            return;
+        }
+        const raw = e.dataset.timestamp;
+        if (!raw) {
+            return;
+        }
+        const m = moment.utc(raw);
+        if (!m.isValid()) {
+            return;
+        }
+        const diffSec = Math.floor((Date.now() - m.valueOf()) / 1000);
+        e.textContent = diffSec < 60 ? 'now' : m.fromNow();
+    });
 }
 $(document).ready(() => {
     updateTimestamps();
@@ -68,21 +84,24 @@ async function toggleNotifications() {
 }
 
 function setNotificationButtonState(notificationState) {
+    if (!notificationState || !notificationState.state) {
+        return;
+    }
     console.log("notificationState:", notificationState.state);
+    window.__webtextingNotificationState = notificationState;
 
     const btn = document.querySelector('#notification-btn');
     if(!btn) {
         return;
     }
+    btn.style.display = 'inline-block';
     btn.dataset.state = notificationState.state;
 
-    //const icon = btn.querySelector('.fas')
     switch(notificationState.state) {
         case "all":
-            if(window.notification_data.remote_identifier) {
-                //btn.style.display = 'none';
+            if(window.notification_data && window.notification_data.remote_identifier) {
                 btn.classList.add("fa-bell");
-            btn.classList.remove("fa-bell-slash");
+                btn.classList.remove("fa-bell-slash");
                 return;
             }
             // note no "break", execution continues to "on" case
@@ -102,33 +121,47 @@ function setNotificationButtonState(notificationState) {
     }
 }
 
-if (window.notification_data) {
-    navigator.serviceWorker.register('webtexting-worker.js').then(async function (registration) {
-        const state = await registration.pushManager.permissionState({userVisibleOnly:true});
-        console.log("push notification permission state:", state);
-        if (state == "denied") {
-            console.log("Push notification permissions denied. Please contact support@accleratenetworks.com.")
-            return;
-        }
+async function refreshNotificationButtonState() {
+    if (!window.notification_data || !navigator.serviceWorker) {
+        return;
+    }
+    const registration = await navigator.serviceWorker.register('webtexting-worker.js');
+    const state = await registration.pushManager.permissionState({userVisibleOnly:true});
+    console.log("push notification permission state:", state);
+    if (state == "denied") {
+        console.log("Push notification permissions denied. Please contact support@accleratenetworks.com.");
+        return;
+    }
 
-        var subscription = await registration.pushManager.getSubscription();
-        console.log("permissionState = " , subscription)
-        var buttonState = {state: "off"};
-        if(subscription) {
-            console.log(subscription.toJSON());
-            buttonState = await fetch('notifications.php', {
-                method: "POST",
-                body: JSON.stringify({
-                    endpoint: subscription.toJSON(),
-                    extension_uuid: window.notification_data.extension_uuid,
-                    // remote_identifier: window.notification_data.remote_identifier,
-                }),
-            }).then((r) => r.json());
-        }
-        let btn = document.querySelector('#notification-btn');
-        if(btn) {
-            btn.style.display = 'inline-block';
-            setNotificationButtonState(buttonState);
-        }
+    var subscription = await registration.pushManager.getSubscription();
+    console.log("permissionState = " , subscription);
+    var buttonState = {state: "off"};
+    if (subscription) {
+        console.log(subscription.toJSON());
+        buttonState = await fetch('notifications.php', {
+            method: "POST",
+            body: JSON.stringify({
+                endpoint: subscription.toJSON(),
+                extension_uuid: window.notification_data.extension_uuid,
+            }),
+        }).then((r) => r.json());
+    }
+    setNotificationButtonState(buttonState);
+}
+
+// Called by ThreadList.vue on mount so navigating MenuList -> ThreadList restores the bell icon (#71)
+window.syncNotificationButtonState = function syncNotificationButtonState() {
+    if (window.__webtextingNotificationState) {
+        setNotificationButtonState(window.__webtextingNotificationState);
+        return;
+    }
+    refreshNotificationButtonState().catch((e) => {
+        console.log("error syncing notification button state:", e);
+    });
+};
+
+if (window.notification_data) {
+    refreshNotificationButtonState().catch((e) => {
+        console.log("error initializing notifications:", e);
     });
 }

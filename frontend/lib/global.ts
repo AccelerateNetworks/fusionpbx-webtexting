@@ -3,6 +3,7 @@ import { reactive } from 'vue'
 import { CPIM } from './CPIM';
 import mitt from 'mitt';
 import { v4 as uuidv4 } from 'uuid';
+import { parseUtcTimestamp, toIsoUtcTimestamp } from './timestamps';
 
 type ConversationData = Record<string, Array<MessageData>>;
 type ThreadChangePayload = {
@@ -70,7 +71,8 @@ type GlobalState = {
     previews: PreviewData,
     page: number,
     oldestMessage: string,
-    polling: boolean
+    polling: boolean,
+    nowTick: number
 };
 const QUERY_LIMIT = 20;  //this limits the number of threadpreview results per load request
 type PreviewData = Map<string, ThreadPreviewData>;
@@ -84,7 +86,8 @@ const state = reactive<GlobalState>({
     previews: new Map<string, ThreadPreviewData>(),
     page: 0,
     oldestMessage: null,
-    polling: false
+    polling: false,
+    nowTick: Date.now()
 });
 
 const emitter = mitt();
@@ -165,7 +168,7 @@ function addThread(key: string, message?: MessageData) {
                 displayName: message.to,
                 bodyPreview: message.body,
                 link: newConversationLink,
-                timestamp: message.timestamp.toISOString(true),
+                timestamp: toIsoUtcTimestamp(message.timestamp),
                 remoteNumber: message.to,
                 ownNumber: message.from,
 
@@ -179,9 +182,9 @@ function addThread(key: string, message?: MessageData) {
                 displayName: message.from,
                 bodyPreview: message.body,
                 link: newConversationLink,
-                timestamp: message.timestamp.toISOString(true),
+                timestamp: toIsoUtcTimestamp(message.timestamp),
                 remoteNumber: message.from,
-                ownNumber: message.to,
+                ownNumber: message.to || '',
             }
             addTempPreview(newIncomingPreview);
         }
@@ -245,17 +248,19 @@ function updatePageNumber() {
     return state.page;
 }
 function updateOldestMessage(newOldestTimestamp: string) {
+    const parsedNew = parseUtcTimestamp(newOldestTimestamp);
+    if (!parsedNew) {
+        return state.oldestMessage;
+    }
     if (state.oldestMessage) {
-        //cast to numbers for this comparison
-        if (Date.parse(newOldestTimestamp) < Date.parse(state.oldestMessage)) {
+        const parsedOld = parseUtcTimestamp(state.oldestMessage);
+        if (!parsedOld || parsedNew.valueOf() < parsedOld.valueOf()) {
             state.oldestMessage = newOldestTimestamp;
         }
     }
     else {
         state.oldestMessage = newOldestTimestamp;
     }
-    //console.log(newOldestTimestamp)
-    //console.log(state.oldestMessage)
     return state.oldestMessage;
 }
 function updateCurrentSessionStartTime(newTimestamp: string) {

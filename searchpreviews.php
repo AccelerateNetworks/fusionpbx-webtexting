@@ -38,19 +38,24 @@ if (!$ownNumber) {
 }
 
 //this is for Contact Search
-if($_GET['query_string'] != null){
-    $query_string = $_GET['query_string'];
-    if(strlen($query_string)>2){
-    }
-}
-else{
-    $query_string = '';
+$query_string = '';
+if (isset($_GET['query_string']) && $_GET['query_string'] !== null) {
+    $query_string = trim((string) $_GET['query_string']);
 }
 
+// Strip non-numeric formatting characters when the query looks like a phone number (#103)
+$digits_only = preg_replace('/\D/', '', $query_string);
+$is_phone_like = ($query_string !== '' && $digits_only !== '' && preg_match('/^[\d\s\-()+.]+$/', $query_string) === 1);
+$search_term = $is_phone_like ? $digits_only : $query_string;
+
+$threadPreviews = [];
+$usedNumbers = [];
+$contacts = [];
 
 $sql = "SELECT *
-FROM webtexting_threads,v_contacts , v_contact_phones
+FROM webtexting_threads, v_contacts, v_contact_phones
 WHERE webtexting_threads.domain_uuid = :domain_uuid
+AND webtexting_threads.local_number = :own_number
 AND webtexting_threads.domain_uuid = v_contacts.domain_uuid
 AND v_contact_phones.contact_uuid = v_contacts.contact_uuid
 AND (
@@ -62,16 +67,29 @@ AND (
             = right(regexp_replace(webtexting_threads.remote_number, '\D', '', 'g'), 10)
     )
 )
-AND (LOWER(CONCAT(v_contacts.contact_organization , ' ' ,v_contacts.contact_name_given , ' ' , v_contacts.contact_name_middle , 
-            ' ' , v_contacts.contact_name_family , ' ' , v_contacts.contact_nickname, ' ', v_contacts.contact_title, ' ', 
-            v_contacts.contact_role) ) LIKE  LOWER('%'||:query_string||'%' )  or v_contact_phones.phone_number LIKE '%'||:query_string||'%' or webtexting_threads.remote_number LIKE '%'||:query_string||'%') ;";
+AND (
+    LOWER(CONCAT(v_contacts.contact_organization , ' ' ,v_contacts.contact_name_given , ' ' , v_contacts.contact_name_middle , 
+        ' ' , v_contacts.contact_name_family , ' ' , v_contacts.contact_nickname, ' ', v_contacts.contact_title, ' ', 
+        v_contacts.contact_role) ) LIKE LOWER('%'||:query_string||'%')
+    OR v_contact_phones.phone_number LIKE '%'||:query_string||'%'
+    OR webtexting_threads.remote_number LIKE '%'||:query_string||'%'
+    OR (:digits_only <> '' AND (
+        regexp_replace(v_contact_phones.phone_number, '\D', '', 'g') LIKE '%'||:digits_only||'%'
+        OR regexp_replace(webtexting_threads.remote_number, '\D', '', 'g') LIKE '%'||:digits_only||'%'
+    ))
+);";
 $parameters['domain_uuid'] = $domain_uuid;
-$parameters['query_string'] = $query_string;
+$parameters['own_number'] = $ownNumber;
+$parameters['query_string'] = $search_term;
+$parameters['digits_only'] = $is_phone_like ? $digits_only : '';
 $solo_conversations = $database->select($sql, $parameters, 'all');
 unset($parameters);
 $z = 0;
 if($solo_conversations){
     foreach ($solo_conversations as $solo) {
+        if (!empty($usedNumbers[$solo['remote_number']])) {
+            continue;
+        }
         $usedNumbers[$solo['remote_number']] = true;
         $threadPreviews[$z]['remoteNumber'] = $solo['remote_number'];
         $threadPreviews[$z]['displayName']= $solo['remote_number'];
@@ -127,7 +145,7 @@ where webtexting_groups.domain_uuid = :domain_uuid
 	AND LOWER(webtexting_groups.name)  LIKE  LOWER('%'||:query_string||'%' ) ";
 $parameters['extension_uuid'] = $extension['extension_uuid'];
 $parameters['domain_uuid'] = $domain_uuid;
-$parameters['query_string'] = $query_string;
+$parameters['query_string'] = $search_term;
 
 $groups = $database->select($sql, $parameters, 'all');
 unset($parameters);
@@ -203,34 +221,38 @@ if($groups){
         $z++;
     }
 }
-//if no group and no contact check if a non-contact non-group thread exists
-else{
-    //if(!$solo_conversations){
-        $sql = "SELECT *
-            FROM webtexting_threads
-            WHERE webtexting_threads.domain_uuid = :domain_uuid
-            AND webtexting_threads.local_number = :own_number
-            AND webtexting_threads.remote_number LIKE  LOWER('%'||:query_string||'%' )   ;";
-            $parameters['domain_uuid'] = $domain_uuid;
-            $parameters['own_number'] = $ownNumber;
-            $parameters['query_string'] = $query_string;
-            $local_to_remote_conversations = $database->select($sql, $parameters, 'all');
-            unset($parameters);
-            if($local_to_remote_conversations){
-                foreach ($local_to_remote_conversations as $local_to_remote) {
-                    $usedNumbers[$local_to_remote['remote_number']] = true;
-                    $threadPreviews[$z]['remoteNumber'] = $local_to_remote['remote_number'];
-                    $threadPreviews[$z]['displayName']= $local_to_remote['remote_number'];
-                    $threadPreviews[$z]['threadUUID'] = $local_to_remote['thread_uuid'];
+// Also include matching non-contact threads (skipping numbers already returned above)
+$sql = "SELECT *
+    FROM webtexting_threads
+    WHERE webtexting_threads.domain_uuid = :domain_uuid
+    AND webtexting_threads.local_number = :own_number
+    AND webtexting_threads.group_uuid IS NULL
+    AND (
+        webtexting_threads.remote_number LIKE LOWER('%'||:query_string||'%')
+        OR (:digits_only <> '' AND regexp_replace(webtexting_threads.remote_number, '\D', '', 'g') LIKE '%'||:digits_only||'%')
+    );";
+$parameters['domain_uuid'] = $domain_uuid;
+$parameters['own_number'] = $ownNumber;
+$parameters['query_string'] = $search_term;
+$parameters['digits_only'] = $is_phone_like ? $digits_only : '';
+$local_to_remote_conversations = $database->select($sql, $parameters, 'all');
+unset($parameters);
+if ($local_to_remote_conversations) {
+    foreach ($local_to_remote_conversations as $local_to_remote) {
+        if (!empty($usedNumbers[$local_to_remote['remote_number']])) {
+            continue;
+        }
+        $usedNumbers[$local_to_remote['remote_number']] = true;
+        $threadPreviews[$z]['remoteNumber'] = $local_to_remote['remote_number'];
+        $threadPreviews[$z]['displayName'] = $local_to_remote['remote_number'];
+        $threadPreviews[$z]['threadUUID'] = $local_to_remote['thread_uuid'];
 
-                    $threadPreviews[$z]['contactEditLink'] = WebtextingContacts::editLink($local_to_remote['contact_uuid']);
-                    $threadPreviews[$z]['link'] = "thread.php?extension_uuid=".$extension['extension_uuid']."&number=".$local_to_remote['remote_number'];
-                    $threadPreviews[$z]['ownNumber'] = $ownNumber;
-                    $threadPreviews[$z]['timestamp'] = $local_to_remote['last_message'];
-                    $z++;
-                }
-            }
-    //}
+        $threadPreviews[$z]['contactEditLink'] = WebtextingContacts::editLink($local_to_remote['contact_uuid'] ?? null);
+        $threadPreviews[$z]['link'] = "thread.php?extension_uuid=".$extension['extension_uuid']."&number=".$local_to_remote['remote_number'];
+        $threadPreviews[$z]['ownNumber'] = $ownNumber;
+        $threadPreviews[$z]['timestamp'] = $local_to_remote['last_message'];
+        $z++;
+    }
 }
 
 
@@ -239,7 +261,7 @@ else{
 $z=0;
 foreach($threadPreviews as $preview){
     $sql = "SELECT * FROM webtexting_messages WHERE extension_uuid = :extension_uuid AND domain_uuid = :domain_uuid AND ";
-    if ($preview['groupUUID'] != null) {
+    if (!empty($preview['groupUUID'])) {
         $sql .= "group_uuid = :group_uuid";
         $parameters['group_uuid'] = $preview['groupUUID'];
     } else {
@@ -251,18 +273,20 @@ foreach($threadPreviews as $preview){
     $parameters['domain_uuid'] = $domain_uuid;
     $last_message = $database->select($sql, $parameters, 'all');
     unset($parameters);
-    if($last_message[0]['content_type'] == 'message/cpim'){
-        $threadPreviews[$z]['bodyPreview'] = 'MMS Message.';
-    }
-    else{
-        $threadPreviews[$z]['bodyPreview'] = $last_message[0]['message'];
-
+    if (!empty($last_message) && isset($last_message[0])) {
+        if ($last_message[0]['content_type'] == 'message/cpim') {
+            $threadPreviews[$z]['bodyPreview'] = 'MMS Message.';
+        } else {
+            $threadPreviews[$z]['bodyPreview'] = $last_message[0]['message'];
+        }
+    } else {
+        $threadPreviews[$z]['bodyPreview'] = '';
     }
     $last_message = false;
     //this is where we find out when the user last accessed each thread
     //If they've opened a thread before they have a thread_uuid 
     //else they haven't and we don't need to calculate unreads
-    if($threadPreviews[$z]['threadUUID']){
+    if(!empty($threadPreviews[$z]['threadUUID'])){
         
         $sql = "SELECT timestamp from webtexting_threads_last_seen WHERE extension_uuid = :extension_uuid AND domain_uuid = :domain_uuid AND thread_uuid = :thread_uuid;";
         $parameters['extension_uuid'] = $extension['extension_uuid'];
@@ -271,11 +295,11 @@ foreach($threadPreviews as $preview){
         $last_seen_stamp = $database->select($sql, $parameters, 'row');
         unset($parameters);
 
-        if($last_seen_stamp['timestamp']){
+        if(!empty($last_seen_stamp['timestamp'])){
             //here is where we would want to prepare and execute the count since last seen query
             $sql = "SELECT COUNT(*) from webtexting_messages WHERE extension_uuid = :extension_uuid AND domain_uuid = :domain_uuid AND
             (start_stamp BETWEEN :last_seen_stamp AND NOW()) AND ";
-            if ($preview['groupUUID'] != null) {
+            if (!empty($preview['groupUUID'])) {
                 $sql .= "group_uuid = :group_uuid AND (to_number = :own_number AND NOT (from_number = to_number));";
                 $parameters['own_number'] = $ownNumber;
                 $parameters['group_uuid'] = $preview['groupUUID'];
@@ -290,7 +314,7 @@ foreach($threadPreviews as $preview){
             $count_since_last_seen = $database->select($sql, $parameters, 'row');
             unset($parameters);
 
-            if($count_since_last_seen['count']){
+            if(!empty($count_since_last_seen['count'])){
                 $threadPreviews[$z]['newMessages'] = $count_since_last_seen['count'];
             }
             $count_since_last_seen = 0;

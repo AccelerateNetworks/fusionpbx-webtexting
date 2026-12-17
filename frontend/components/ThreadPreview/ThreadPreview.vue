@@ -1,8 +1,7 @@
 <script lang="ts">
 import Conversation from '../conversation/Conversation.vue';
-import { MessageData, emitter, ThreadChangePayload } from '../../lib/global'
-import moment from 'moment';
-
+import { MessageData, emitter, state, ThreadChangePayload } from '../../lib/global';
+import { formatPreviewTimestamp } from '../../lib/timestamps';
 
 export default {
     name: 'ThreadPreview',
@@ -17,7 +16,7 @@ export default {
             type: String,
         },
         timestamp: {
-            type: String,
+            type: [String, Number, Object],
         },
         remoteNumber: {
             type: String,
@@ -50,9 +49,18 @@ export default {
     },
     components: { Conversation },
     data() {
-        return{
-            newMessagesData:this.$props.newMessages ? this.$props.newMessages : 0
-        }
+        return {
+            state: state,
+            newMessagesData: this.$props.newMessages ? this.$props.newMessages : 0,
+            _onUpdateLastMessage: null as null | ((message: any) => void),
+        };
+    },
+    watch: {
+        newMessages(val: number | undefined) {
+            if (!this.currentThread) {
+                this.newMessagesData = val ? Number(val) : 0;
+            }
+        },
     },
     computed: {
         currentThread() {
@@ -67,8 +75,8 @@ export default {
             }
             return false;
         },
-        updatedTimestamp(){
-           return moment.utc(this.$props.timestamp).fromNow()
+        updatedTimestamp() {
+            return formatPreviewTimestamp(this.$props.timestamp as any, this.state.nowTick);
         }
     },
     emits: {
@@ -95,36 +103,45 @@ export default {
             emitter.emit("thread-change",payload)
         },
         newMessageHandler(){
-            if(this.currentThread=='activeThread'){
+            if(this.currentThread){
                 this.newMessagesData = 0;
             }
         }
     },
     mounted(){
-        emitter.on("update-last-message", (message: MessageData) => {
-            //cpim is either group or individual message, 
-            if (message.content_type == "message/cpim") {
-                //group check
-                if( message.group_uuid && this.groupUUID && message.group_uuid == this.groupUUID){
+        this._onUpdateLastMessage = (message: any) => {
+            if (!message || message.direction !== 'incoming') {
+                return;
+            }
+            if (this.currentThread) {
+                return;
+            }
+            const contentType = message.contentType || message.content_type;
+            const fromNumber = message.from || message.from_number;
+            const groupUuid =
+                message.group_uuid ||
+                message.cpim?.headers?.['Group-UUID'] ||
+                message.cpim?.headers?.['group-uuid'];
 
-                    if (message.direction == 'incoming') {
-                        this.newMessagesData++;
-                    }
+            if (contentType == "message/cpim") {
+                if (groupUuid && this.groupUUID && groupUuid == this.groupUUID) {
+                    this.newMessagesData++;
+                } else if (!groupUuid && this.remoteNumber && this.remoteNumber == fromNumber && !this.groupUUID) {
+                    this.newMessagesData++;
                 }
-                //if not group then solo w/attachment
-                else{                                    
-                    if (message.direction == 'incoming' && this.remoteNumber == message.from_number && !message.group_uuid) {
-                        this.newMessagesData++;
-                    }
+            } else {
+                if (fromNumber && fromNumber == this.remoteNumber && !this.groupUUID) {
+                    this.newMessagesData++;
                 }
             }
-            //if not cpim then message/text due to current architecture still have to filter out group messages from individual messages
-            else {
-                if(message.direction == 'incoming' && message.from_number == this.remoteNumber && !this.groupUUID){
-                        this.newMessagesData++;
-                }
-            }                
-        })
+        };
+        emitter.on("update-last-message", this._onUpdateLastMessage);
+    },
+    beforeUnmount() {
+        if (this._onUpdateLastMessage) {
+            emitter.off("update-last-message", this._onUpdateLastMessage);
+            this._onUpdateLastMessage = null;
+        }
     }
 }
 </script>

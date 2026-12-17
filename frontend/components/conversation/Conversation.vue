@@ -161,37 +161,44 @@ export default {
         "/app/contacts/contact_edit.php",
       conversationKey: conversationKey,
       messages: new Array<MessageData>(),
+      _observer: null as IntersectionObserver | null,
+      _handlers: {} as Record<string, any>,
+      _touchHandlers: null as null | { el: Element; start: any; move: any; end: any },
     };
   },
 
   mounted() {
     if (this.$route.query.number) {
       this.conversationKey = this.$route.query.number;
-      //emitter.emit('backfill-requested', this.conversationKey);
     } else if (this.$route.query.group) {
       this.conversationKey = this.$route.query.group;
-      //emitter.emit('backfill-requested', this.conversationKey);
-      const groupTag:any = document.getElementsByName("group");
-      groupTag[0].value = this.$route.query.group;
+      this.syncRenameGroupUuid();
     }
 
-    emitter.on("scroll-to-bottom", this.toBottom);
+    const register = (evt: string, fn: any) => {
+      this._handlers[evt] = fn;
+      emitter.on(evt, fn);
+    };
 
-    let observer = new IntersectionObserver(this.onObserve, {
+    register("scroll-to-bottom", this.toBottom);
+
+    this._observer = new IntersectionObserver(this.onObserve, {
       root: this.$refs.message_container,
       rootMargin: "0px",
       threshold: 0.5,
     });
-    observer.observe(this.$refs.top);
-    observer.observe(this.$refs.bottom);
+    if (this.$refs.top) {
+      this._observer.observe(this.$refs.top);
+    }
+    if (this.$refs.bottom) {
+      this._observer.observe(this.$refs.bottom);
+    }
 
-    emitter.on("backfill-complete", () => {
+    register("backfill-complete", () => {
       if (!this.backfillAvailable) {
-        //console.log("conversation fully backfilled, refusing to attempt to backfill more");
         return;
       } else if (this.topVisible && this.bottomVisible) {
         console.log("top and bottom of conversation visible, attempting to backfill immediately");
-        //emitter.emit("backfill-requested", this.conversationKey);
         return;
       }
       setTimeout(() => {
@@ -202,52 +209,50 @@ export default {
       }, 5000);
     });
 
-    emitter.on("conversation-fully-backfilled", () => {
+    register("conversation-fully-backfilled", () => {
       this.backfillAvailable = false;
     });
-    emitter.on("new-message-ingested", () =>{
+    register("new-message-ingested", () => {
       console.log("new message ingested, attempting to backfill conversation ", this.conversationKey);
       emitter.emit("backfill-requested", this.conversationKey);
       this.backfillAvailable = true;
     });
-    // emitter.on("document-unhidden", () => {
-    //   console.log("document unhidden, attempting to backfill conversation ", this.conversationKey);
-    //   this.backfillAvailable = true;
-    //   emitter.emit("backfill-requested", this.conversationKey);
-    // });
 
-    emitter.on("thread-changed", (newDisplayName: String) => {
-      //console.log(`thread changed new display name is ${newDisplayName}`);
+    register("thread-changed", (newDisplayName: String) => {
       this.title = newDisplayName;
     });
 
-    let touchstartY:any = 0;
+    let touchstartY: any = 0;
     const refreshElement = document.getElementsByClassName("thread-header")[0];
-    refreshElement.addEventListener("touchstart", (touchStartEvent:TouchEvent) => {
-      touchstartY = touchStartEvent.touches[0].clientY;
-    });
-    refreshElement.addEventListener("touchmove", (touchmove:TouchEvent) => {
-      const touchY:any = touchmove.touches[0].clientY;
-      const touchDiff = touchY - touchstartY;
-      let pullToRefresh = document.querySelector(".pull-to-refresh");
-      if (touchDiff > 0 && window.scrollY === 0 && pullToRefresh) {
-        pullToRefresh.classList.add("visible");
-        //e.preventDefault();
-      }
-    });
-    refreshElement.addEventListener("touchend", (touchend:TouchEvent) => {
-      let pullToRefresh = document.querySelector(".pull-to-refresh");
-
-      if (pullToRefresh && pullToRefresh.classList.contains("visible")) {
-        pullToRefresh.classList.remove("visible");
-        location.reload();
-      }
-    });
+    if (refreshElement) {
+      const onTouchStart = (touchStartEvent: TouchEvent) => {
+        touchstartY = touchStartEvent.touches[0].clientY;
+      };
+      const onTouchMove = (touchmove: TouchEvent) => {
+        const touchY: any = touchmove.touches[0].clientY;
+        const touchDiff = touchY - touchstartY;
+        const pullToRefresh = document.querySelector(".pull-to-refresh");
+        if (touchDiff > 0 && window.scrollY === 0 && pullToRefresh) {
+          pullToRefresh.classList.add("visible");
+        }
+      };
+      const onTouchEnd = () => {
+        const pullToRefresh = document.querySelector(".pull-to-refresh");
+        if (pullToRefresh && pullToRefresh.classList.contains("visible")) {
+          pullToRefresh.classList.remove("visible");
+          location.reload();
+        }
+      };
+      refreshElement.addEventListener("touchstart", onTouchStart);
+      refreshElement.addEventListener("touchmove", onTouchMove);
+      refreshElement.addEventListener("touchend", onTouchEnd);
+      this._touchHandlers = { el: refreshElement, start: onTouchStart, move: onTouchMove, end: onTouchEnd };
+    }
   },
   beforeUpdate() {
+    // M1: Only sync hidden group UUID on re-renders — never overwrite #rename-group-name while typing!
     if (this.$route.query.group) {
-      const groupTag:any = document.getElementsByName("group");
-      groupTag[0].value = this.$route.query.group;
+      this.syncRenameGroupUuid();
     }
   },
   watch: {
@@ -277,6 +282,47 @@ export default {
     },
   },
   methods: {
+    getCurrentGroupName(groupId: string): string {
+      const preview = this.state.previews?.get(groupId);
+      const rawName =
+        preview && preview.displayName && preview.displayName !== groupId
+          ? preview.displayName
+          : this.title && this.title !== groupId
+            ? String(this.title)
+            : "";
+      // Unnamed groups fall back to a raw comma-separated list of phone numbers; leave blank so placeholder shows
+      if (!rawName || /^[\d,\s+]+$/.test(rawName)) {
+        return "";
+      }
+      return rawName;
+    },
+    syncRenameGroupUuid() {
+      const groupId = (this.$route.query.group as string) || this.groupUUID;
+      if (!groupId) {
+        return;
+      }
+      const groupTag =
+        (document.getElementById("rename-group-uuid") as HTMLInputElement | null) ||
+        (document.getElementsByName("group")[0] as HTMLInputElement | undefined);
+      if (groupTag) {
+        groupTag.value = groupId;
+      }
+    },
+    openRenameGroupModal() {
+      const groupId = (this.$route.query.group as string) || this.groupUUID;
+      this.syncRenameGroupUuid();
+      if (groupId) {
+        const nameInput =
+          (document.getElementById("rename-group-name") as HTMLInputElement | null) ||
+          (document.querySelector('#modal-rename-group input[name="name"]') as HTMLInputElement | null);
+        if (nameInput) {
+          nameInput.value = this.getCurrentGroupName(groupId);
+        }
+      }
+      if (typeof window !== "undefined" && typeof (window as any).modal_open === "function") {
+        (window as any).modal_open("modal-rename-group");
+      }
+    },
     scrollToBottom() {
       const messageContainer = this.$refs.message_container;
       messageContainer.scrollTo(0, messageContainer.scrollHeight);
@@ -315,11 +361,21 @@ export default {
       }
     },
   },
-  beforeDestroy() {
-    const refreshElement = document.getElementsByClassName("thread-header")[0];
-    refreshElement.removeEventListener("touchend", ontouchend);
-    refreshElement.removeEventListener("touchmove", ontouchmove);
-    refreshElement.removeEventListener("touchstart", ontouchstart);
+  beforeUnmount() {
+    if (this._observer) {
+      this._observer.disconnect();
+      this._observer = null;
+    }
+    if (this._touchHandlers) {
+      this._touchHandlers.el.removeEventListener("touchstart", this._touchHandlers.start);
+      this._touchHandlers.el.removeEventListener("touchmove", this._touchHandlers.move);
+      this._touchHandlers.el.removeEventListener("touchend", this._touchHandlers.end);
+      this._touchHandlers = null;
+    }
+    for (const [evt, fn] of Object.entries(this._handlers)) {
+      emitter.off(evt, fn);
+    }
+    this._handlers = {};
   },
 };
 </script>
@@ -357,7 +413,7 @@ export default {
           v-else-if="this.$route.query.group"
           href="javascript: void(0);"
           class="white btn btn-large"
-          onclick="modal_open('modal-rename-group');"
+          @click.prevent="openRenameGroupModal"
         >
           <span class="fas fa-edit fa-fw"> </span>
         </a>
@@ -401,6 +457,7 @@ export default {
         :remoteNumber="remoteNumber"
         :groupUUID="this.$route.query.group"
         :ownNumber="ownNumber"
+        :extensionUUID="extension_uuid"
         location="Conversation"
       />
       <div class="statusbox">
