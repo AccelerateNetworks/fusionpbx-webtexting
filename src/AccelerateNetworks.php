@@ -3,7 +3,10 @@ require_once __DIR__ . '/WebtextingSecrets.php';
 
 final class AccelerateNetworks {
     static function GetInboundSMSRouting(string $number) {
-        $client = new GuzzleHttp\Client();
+        $client = new GuzzleHttp\Client([
+            'timeout' => 15,
+            'connect_timeout' => 5,
+        ]);
         $res = $client->request(
             'GET', "https://sms.callpipe.com/client?asDialed=".urlencode($number), [
                 'headers' => [
@@ -19,7 +22,10 @@ final class AccelerateNetworks {
 
     static function RegisterInboundRoutingWithStatus(string $number, string $url): array {
         try {
-            $client = new GuzzleHttp\Client();
+            $client = new GuzzleHttp\Client([
+            'timeout' => 15,
+            'connect_timeout' => 5,
+        ]);
             $res = $client->request(
                 'POST', "https://sms.callpipe.com/client/register", [
                     'headers' => [
@@ -185,7 +191,10 @@ final class AccelerateNetworks {
         if ($cached && (int)($cached['expires'] ?? 0) > time() + 120) {
             return $token = $cached['access'];
         }
-        $client = new GuzzleHttp\Client();
+        $client = new GuzzleHttp\Client([
+            'timeout' => 15,
+            'connect_timeout' => 5,
+        ]);
         if ($cached && !empty($cached['refresh'])) {
             $res = $client->request(
                 'POST', "https://sms.callpipe.com/refresh", [

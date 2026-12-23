@@ -315,7 +315,10 @@ export default {
             }
             emitter.emit("email-forwarding-register-success", args);
         });
-        register("update-db-message-failed", (payload) => {
+        register("update-db-message-failed", (payload: { key?: string; id?: string }) => {
+            if (payload?.key && payload?.id) {
+                updateMessageStatus(payload.key, payload.id, false);
+            }
         });
         register("message-success", (payload: MessageSuccessPayload) => {
             updateMessageStatus(payload.key, payload.id, true);

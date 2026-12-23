@@ -1,5 +1,5 @@
 import { CPIM } from './CPIM';
-import { emitter, state, MessageData } from './global';
+import { emitter, state, MessageData, normalizeDeliveredStatus } from './global';
 import moment from 'moment';
 import { BackfillMessages, insertMessageInHistory } from './backfill';
 import { parseUtcTimestamp } from './timestamps';
@@ -119,7 +119,7 @@ export async function backfillFromTimestamp(
                             from: m.from_number,
                             to: m.to_number,
                             body: m.message,
-                            delivered: m.delivered,
+                            delivered: normalizeDeliveredStatus(m.delivered),
                         };
                         break;
                     case "message/cpim":
@@ -139,7 +139,7 @@ export async function backfillFromTimestamp(
                                 from: m.from_number,
                                 to: m.to_number,
                                 cpim: CPIM.fromString(m.message),
-                                delivered: m.delivered,
+                                delivered: normalizeDeliveredStatus(m.delivered),
                             };
                         }
                         break;

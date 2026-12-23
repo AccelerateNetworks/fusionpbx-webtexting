@@ -200,7 +200,7 @@ final class Messages
         return $groupUUID;
     }
 
-    public static function findRecipients(string $domainUUID, string $extensionUUID, string $ourNumber, string $groupUUID): string
+    public static function findRecipients(string $domainUUID, string $extensionUUID, string $ourNumber, string $groupUUID): ?string
     {
         error_log("finding recipients for group:\ndomainUUID=" . $domainUUID . "\nextensionUUID=" . $extensionUUID . "\nourNumber=" . $ourNumber . "\ngroupUUID=" . $groupUUID . "\n");
         $sql = "SELECT members FROM webtexting_groups WHERE domain_uuid = :domain_uuid AND extension_uuid = :extension_uuid AND group_uuid = :group_uuid";
@@ -278,32 +278,45 @@ final class Messages
 
         return $messageUUID;
     }///
-    /* Update the delivery status of a message
+    /* Update the delivery status of a message.
+     * Matches on message_uuid scoped by domain_uuid or extension_uuid so shared numbers
+     * (where Save writes under LocalNumber::Get()->extensionUUID) still update reliably (#1).
      *
-     * @param string $messageUUID   the UUID of the message to update
-     * @param bool   $sentStatus    the new delivery status
-     * @param string $extensionUUID the extension UUID associated with the message
+     * @param string      $messageUUID the UUID of the message to update
+     * @param bool        $sentStatus  the new delivery status
+     * @param string      $scopeUUID   domain_uuid or extension_uuid for tenant scoping
+     * @param object|null $db          optional database handle for unit testing
      *
-     * @return bool true on success, false on failure
+     * @return array{statusCode: int, updated: bool, error?: string, messages?: mixed}
      */
-    public static function UpdateStatus(string $messageUUID, bool $sentStatus, string $extensionUUID)
+    public static function UpdateStatus(string $messageUUID, bool $sentStatus, string $scopeUUID, ?object $db = null)
     {
-        $database = new database;
-        $sql = "UPDATE webtexting_messages SET delivered = :delivered WHERE message_uuid = :message_uuid AND extension_uuid = :extension_uuid";
-        $parameters['delivered'] = $sentStatus;
-        $parameters['message_uuid'] = $messageUUID;
-        $parameters['extension_uuid'] = $extensionUUID;
-        if (!$database->execute($sql, $parameters)) {
-            unset($parameters);
+        $database = $db ?? new database;
+        $sql = "UPDATE webtexting_messages
+                SET delivered = :delivered::boolean
+                WHERE message_uuid = :message_uuid
+                  AND (domain_uuid = :scope_uuid OR extension_uuid = :scope_uuid)
+                RETURNING message_uuid";
+        $parameters = [
+            'delivered' => $sentStatus ? 'true' : 'false',
+            'message_uuid' => $messageUUID,
+            'scope_uuid' => $scopeUUID,
+        ];
+        $row = $database->select($sql, $parameters, 'row');
+        if ($row === false || !is_array($row) || empty($row['message_uuid'])) {
+            $errMsg = is_array($database->message ?? null) ? ($database->message['message'] ?? 'no matching row') : 'no matching row';
+            error_log("Messages::UpdateStatus failed for message_uuid={$messageUUID} scope={$scopeUUID}: {$errMsg}");
             return array(
-                "error" => "failed to update sms destination",
-                "messages" => $database->message,
+                "error" => "failed to update message delivery status",
+                "messages" => $database->message ?? null,
                 "statusCode" => 520,
+                "updated" => false,
             );
         }
         return array(
-            "messages" => $database->message,
+            "messages" => $database->message ?? null,
             "statusCode" => 200,
+            "updated" => true,
         );
     }
 

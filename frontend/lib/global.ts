@@ -95,6 +95,16 @@ const state = reactive<GlobalState>({
 });
 
 const emitter = mitt();
+function normalizeDeliveredStatus(raw: unknown): boolean | undefined {
+    if (raw === true || raw === 't' || raw === 'true' || raw === 1) {
+        return true;
+    }
+    if (raw === false || raw === 'f' || raw === 'false' || raw === 0) {
+        return false;
+    }
+    return undefined;
+}
+
 // add handling for 'do not add' fail case key from SIP.ts
 function updateMessageStatus(key: string, id: string, status: boolean): MessageSuccessPayload {
     console.log("trying to update message with key: " + key + " to status: " + status);
@@ -277,4 +287,4 @@ function updateCurrentSessionStartTime(newTimestamp: string) {
     return state.currentSessionStartTime;
 }
 
-export { state, emitter, QUERY_LIMIT, MessageData, GlobalState, ThreadChangePayload, MenuChangePayload, addMessage, addPreview, updatePageNumber, ThreadPreviewData, updateMessageStatus, MessageSuccessPayload, updateCurrentSessionStartTime }
+export { state, emitter, QUERY_LIMIT, MessageData, GlobalState, ThreadChangePayload, MenuChangePayload, addMessage, addPreview, updatePageNumber, ThreadPreviewData, updateMessageStatus, normalizeDeliveredStatus, MessageSuccessPayload, updateCurrentSessionStartTime }

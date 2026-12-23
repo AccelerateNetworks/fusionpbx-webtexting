@@ -1539,3 +1539,150 @@ describe('#61 Send Contact Card (vCard 3.0)', () => {
         expect(xssImgCtx.embedImage).toBeNull();
     });
 });
+
+describe('#1 Outbound SMS/MMS delivery & failure reporting', () => {
+    test('sendMessage POSTs JSON without leaking message body in query string and normalizes success/failure/network errors', async () => {
+        const { sendMessage } = await import('./lib/sendMessage');
+        const msg: any = {
+            direction: 'outgoing',
+            contentType: 'text/plain',
+            timestamp: moment.utc('2026-12-23T01:00:00Z'),
+            id: 'msg-1',
+            from: '12065550100',
+            to: '14255550199',
+            body: 'Secret OTP 991234',
+        };
+
+        // 1. Success (200 JSON) — no query string on URL
+        const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+            ok: true,
+            status: 200,
+            statusText: 'OK',
+            text: async () => JSON.stringify({ id: 'msg-1', key: '14255550199', delivered: true, statusCode: 200, ReasonPhrase: 'OK' }),
+        } as unknown as Response);
+        try {
+            const okRes = await sendMessage(msg);
+            expect(fetchSpy).toHaveBeenCalledWith('/app/webtexting/outbound-hook.php', expect.objectContaining({
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+            }));
+            expect(String(fetchSpy.mock.calls[0][0])).not.toContain('?');
+            expect(okRes.delivered).toBe(true);
+            expect(okRes.statusCode).toBe(200);
+            expect(okRes.error).toBeUndefined();
+
+            // 2. Carrier rejection (502 JSON)
+            fetchSpy.mockResolvedValueOnce({
+                ok: false,
+                status: 502,
+                statusText: 'Bad Gateway',
+                text: async () => JSON.stringify({ id: 'msg-1', delivered: false, statusCode: 503, ReasonPhrase: 'Service Unavailable', error: 'Carrier temporarily unavailable' }),
+            } as unknown as Response);
+            const failRes = await sendMessage(msg);
+            expect(failRes.delivered).toBe(false);
+            expect(failRes.statusCode).toBe(503);
+            expect(failRes.error).toBe('Carrier temporarily unavailable');
+
+            // 3. Non-JSON 500 HTML response does not crash JSON.parse
+            fetchSpy.mockResolvedValueOnce({
+                ok: false,
+                status: 500,
+                statusText: 'Internal Server Error',
+                text: async () => '<html>500 Error</html>',
+            } as unknown as Response);
+            const htmlRes = await sendMessage(msg);
+            expect(htmlRes.delivered).toBe(false);
+            expect(htmlRes.statusCode).toBe(500);
+            expect(htmlRes.error).toContain('HTTP 500');
+
+            // 4. Fail-closed on 200 empty body, 200 HTML, and 200 with delivered: false
+            fetchSpy.mockResolvedValueOnce({
+                ok: true,
+                status: 200,
+                statusText: 'OK',
+                text: async () => '',
+            } as unknown as Response);
+            expect((await sendMessage(msg)).delivered).toBe(false);
+
+            fetchSpy.mockResolvedValueOnce({
+                ok: true,
+                status: 200,
+                statusText: 'OK',
+                text: async () => '<b>PHP Warning</b>',
+            } as unknown as Response);
+            expect((await sendMessage(msg)).delivered).toBe(false);
+
+            fetchSpy.mockResolvedValueOnce({
+                ok: true,
+                status: 200,
+                statusText: 'OK',
+                text: async () => JSON.stringify({ delivered: false, statusCode: 502, error: 'Carrier error' }),
+            } as unknown as Response);
+            const explicitFalse = await sendMessage(msg);
+            expect(explicitFalse.delivered).toBe(false);
+            expect(explicitFalse.error).toBe('Carrier error');
+
+            // 5. Network rejection returns clean structured failure warning about uncertain delivery
+            fetchSpy.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+            const netRes = await sendMessage(msg);
+            expect(netRes.delivered).toBe(false);
+            expect(netRes.statusCode).toBe(0);
+            expect(netRes.ReasonPhrase).toBe('Network Error');
+            expect(netRes.error).toContain('Could not confirm whether your message was sent');
+        } finally {
+            fetchSpy.mockRestore();
+        }
+    });
+
+    test('normalizeDeliveredStatus handles booleans, postgres t/f strings, and null/undefined; updateMessageStatus flips pending bubble to false', async () => {
+        const { normalizeDeliveredStatus, updateMessageStatus } = await import('./lib/global');
+        expect(normalizeDeliveredStatus(true)).toBe(true);
+        expect(normalizeDeliveredStatus('t')).toBe(true);
+        expect(normalizeDeliveredStatus(false)).toBe(false);
+        expect(normalizeDeliveredStatus('f')).toBe(false);
+        expect(normalizeDeliveredStatus(null)).toBeUndefined();
+        expect(normalizeDeliveredStatus(undefined)).toBeUndefined();
+
+        state.conversations['14255550199'] = [{
+            id: 'inflight-1',
+            direction: 'outgoing',
+            contentType: 'text/plain',
+            timestamp: moment.utc('2026-12-23T01:00:00Z'),
+            from: '12065550100',
+            to: '14255550199',
+            body: 'test',
+            delivered: undefined,
+        }];
+        try {
+            updateMessageStatus('14255550199', 'inflight-1', false);
+            expect(state.conversations['14255550199'][0].delivered).toBe(false);
+        } finally {
+            delete state.conversations['14255550199'];
+        }
+    });
+
+    test('AlertFactory stacks, caps, dismisses individual alerts, and cleans up message-failed listeners on unmount', async () => {
+        const AlertFactory = (await import('./components/Alerts/AlertFactory.vue')).default as any;
+        const ctx: any = { ...AlertFactory.data() };
+        for (const [k, fn] of Object.entries(AlertFactory.methods)) {
+            ctx[k] = (fn as Function).bind(ctx);
+        }
+        AlertFactory.mounted.call(ctx);
+        try {
+            for (let i = 1; i <= 7; i++) {
+                emitter.emit('message-failed', { error: `Fail ${i}`, statusCode: 502, ReasonPhrase: 'Bad Gateway' });
+            }
+            expect(ctx.AlertList).toHaveLength(5);
+            expect(ctx.AlertList[0].error).toBe('Fail 3');
+            const keyToRemove = ctx.AlertList[0]._key;
+            ctx.RemoveAlert(keyToRemove);
+            expect(ctx.AlertList).toHaveLength(4);
+            expect(ctx.AlertList.some((a: any) => a._key === keyToRemove)).toBe(false);
+        } finally {
+            AlertFactory.beforeUnmount.call(ctx);
+        }
+        const countBefore = ctx.AlertList.length;
+        emitter.emit('message-failed', { error: 'After unmount', statusCode: 500 });
+        expect(ctx.AlertList).toHaveLength(countBefore);
+    });
+});

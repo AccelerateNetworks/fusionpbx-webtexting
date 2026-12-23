@@ -6,7 +6,7 @@ import WebTextingContainer from "./components/WebTextingContainer/WebTextingCont
 import { BackfillMessages } from "./lib/backfill";
 import { backfillFromTimestamp } from "./lib/backfillFromTimestamp";
 import { loadPreviews } from "./lib/backfillPreviews";
-import { emitter, MessageData, addMessage, state } from "./lib/global";
+import { emitter, MessageData, addMessage, updateMessageStatus, state } from "./lib/global";
 import { sendMessage } from "./lib/sendMessage";
 import {
   updateLastSeen,
@@ -178,12 +178,10 @@ export const initializeWebTextingContainer =
       sendMessageQuery.from_host = opts.server;
       sendMessageQuery.extensionUUID = opts.extensionUUID;
       let sendMessageResponse = await sendMessage(sendMessageQuery);
-      //console.log(sendMessageResponse);
-      if (sendMessageResponse && sendMessageResponse.statusCode && sendMessageResponse.statusCode == 200) {
-        sendMessageQuery.id = sendMessageResponse.id;
+      if (sendMessageResponse && sendMessageResponse.delivered) {
+        sendMessageQuery.id = sendMessageResponse.id || sendMessageQuery.id;
         sendMessageQuery.key = sendMessageResponse.key;
         sendMessageQuery.delivered = true;
-        sendMessageResponse.delivered = true;
         //add message to state
         let sentGroupUUID: string | undefined;
         if (message.cpim && (message.cpim.headers['Group-UUID'] || message.cpim.headers['group-uuid'])) {
@@ -205,13 +203,21 @@ export const initializeWebTextingContainer =
         }
       }
       else {
+        sendMessageQuery.id = sendMessageResponse?.id || sendMessageQuery.id;
+        sendMessageQuery.key = sendMessageResponse?.key;
         sendMessageQuery.delivered = false;
+        let failedGroupUUID: string | undefined;
+        let threadKey: string;
         if (message.cpim && (message.cpim.headers['Group-UUID'] || message.cpim.headers['group-uuid'])) {
-          const cpimThreadID = calculateCPIMThreadID(message.cpim, message.direction, message.to, message.from);
-          addMessage(cpimThreadID, sendMessageQuery);
+          threadKey = calculateCPIMThreadID(message.cpim, message.direction, message.to, message.from);
+          failedGroupUUID = message.cpim.headers['Group-UUID'] || message.cpim.headers['group-uuid'];
+        } else {
+          threadKey = sendMessageQuery.key || message.to;
         }
-        else {
-          addMessage(message.to, sendMessageQuery);
+        sendMessageQuery.key = threadKey;
+        addMessage(threadKey, sendMessageQuery);
+        if (sendMessageQuery.id) {
+          updateMessageStatus(threadKey, sendMessageQuery.id, false);
         }
         emitter.emit('message-failed', {
           ...sendMessageQuery,
@@ -220,6 +226,15 @@ export const initializeWebTextingContainer =
           error: sendMessageResponse?.error ?? 'Message could not be delivered.',
           type: 'Error',
         });
+        if (router.currentRoute.value.path === '/createthread.php') {
+          if (failedGroupUUID) {
+            await loadPreviews(opts.extensionUUID, undefined, true);
+            router.push(`/thread.php?extension_uuid=${opts.extensionUUID}&group=${encodeURIComponent(failedGroupUUID)}`);
+          } else if (sendMessageQuery.to) {
+            await loadPreviews(opts.extensionUUID, undefined, true);
+            router.push(`/thread.php?extension_uuid=${opts.extensionUUID}&number=${encodeURIComponent(sendMessageQuery.to)}`);
+          }
+        }
       }
 
     });

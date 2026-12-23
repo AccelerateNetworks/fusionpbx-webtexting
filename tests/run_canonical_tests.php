@@ -8,6 +8,7 @@ require_once __DIR__ . '/../src/ThreadLifecycleHelper.php';
 require_once __DIR__ . '/../src/EmailReplyHelper.php';
 require_once __DIR__ . '/../src/UploadHelper.php';
 require_once __DIR__ . '/../src/DashboardHelper.php';
+require_once __DIR__ . '/../src/OutboundDeliveryHelper.php';
 
 $raw = file_get_contents(__DIR__ . '/vectors/numbers.json');
 if ($raw === false) {
@@ -409,9 +410,130 @@ foreach ($array['dashboard_widgets'] as $wIdx => $w) {
     }
 }
 
+// ---- #1 OutboundDeliveryHelper & Messages::UpdateStatus ----
+require_once __DIR__ . '/../src/Messages.php';
+
+$odOk = OutboundDeliveryHelper::normalizeProviderResult(json_encode([
+    'statusCode' => 200,
+    'ReasonPhrase' => 'OK',
+    'sourceURL' => 'https://sms.callpipe.com/message/send',
+    'timestamp' => '2026-12-23T01:00:00+00:00',
+]));
+$assertSame(true, $odOk['ok'], '#1 HTTP 200 normalized as delivered');
+$assertSame(200, $odOk['statusCode'], '#1 HTTP 200 status preserved');
+$assertSame('', $odOk['error'], '#1 HTTP 200 has empty error');
+
+$odAccepted = OutboundDeliveryHelper::normalizeProviderResult(json_encode(['statusCode' => '202', 'ReasonPhrase' => 'Accepted']));
+$assertSame(true, $odAccepted['ok'], '#1 numeric-string 202 normalized as delivered');
+$assertSame(202, $odAccepted['statusCode'], '#1 numeric-string 202 cast to int');
+
+$odMissingCode = OutboundDeliveryHelper::normalizeProviderResult(json_encode(['ReasonPhrase' => 'Odd', 'error' => ['nested' => 1]]));
+$assertSame(false, $odMissingCode['ok'], '#1 missing statusCode fails closed');
+$assertSame(502, $odMissingCode['statusCode'], '#1 missing statusCode defaults to 502');
+$assertSame('', $odMissingCode['rawError'], '#1 non-string error ignored safely');
+
+$odFail = OutboundDeliveryHelper::normalizeProviderResult(json_encode([
+    'statusCode' => 503,
+    'ReasonPhrase' => 'Service Unavailable',
+    'error' => 'Internal carrier FooBar down',
+]));
+$assertSame(false, $odFail['ok'], '#1 HTTP 503 normalized as failed');
+$assertSame(503, $odFail['statusCode'], '#1 HTTP 503 status preserved');
+$assertSame('Internal carrier FooBar down', $odFail['rawError'], '#1 rawError preserved for server logs');
+$assertSame(false, strpos($odFail['error'], 'FooBar') !== false, '#1 customer-facing error hides internal carrier name');
+
+$odTimeout = OutboundDeliveryHelper::normalizeProviderResult(json_encode(['statusCode' => 504, 'ReasonPhrase' => 'Gateway Timeout']));
+$assertSame(true, strpos($odTimeout['error'], 'may not have been sent') !== false, '#1 504 timeout warns message may not have been sent');
+
+$odEmpty = OutboundDeliveryHelper::normalizeProviderResult(null);
+$assertSame(false, $odEmpty['ok'], '#1 null provider result normalized as failed');
+$assertSame(502, $odEmpty['statusCode'], '#1 null provider result maps to 502');
+
+$odBadJson = OutboundDeliveryHelper::normalizeProviderResult('<html>502 Bad Gateway</html>');
+$assertSame(false, $odBadJson['ok'], '#1 HTML provider result normalized as failed');
+
+$assertSame(400, OutboundDeliveryHelper::httpStatusForFailure(400), '#1 upstream 400 -> 400');
+$assertSame(400, OutboundDeliveryHelper::httpStatusForFailure(422), '#1 upstream 422 -> 400');
+$assertSame(429, OutboundDeliveryHelper::httpStatusForFailure(429), '#1 upstream 429 -> 429');
+$assertSame(504, OutboundDeliveryHelper::httpStatusForFailure(504), '#1 upstream 504 -> 504');
+$assertSame(502, OutboundDeliveryHelper::httpStatusForFailure(500), '#1 upstream 500 -> 502 (never 505)');
+$assertSame(502, OutboundDeliveryHelper::httpStatusForFailure(401), '#1 upstream 401 -> 502');
+
+$assertSame('Invalid recipient', OutboundDeliveryHelper::extractUpstreamError('{"error":"Invalid recipient"}'), '#1 extracts JSON error');
+$assertSame('Rate limited', OutboundDeliveryHelper::extractUpstreamError('{"message":"Rate limited"}'), '#1 extracts JSON message');
+$assertSame('', OutboundDeliveryHelper::extractUpstreamError('not json'), '#1 ignores non-JSON error body');
+
+// sanitizeErrorMessage: control chars + 240-char UTF-8 safe cut
+$assertSame('Bad line break', OutboundDeliveryHelper::sanitizeErrorMessage("Bad\r\nline\0break"), '#1 strips control chars');
+$mbLong = str_repeat('é', 260);
+$mbCut = OutboundDeliveryHelper::sanitizeErrorMessage($mbLong);
+$assertSame(true, json_encode($mbCut) !== false, '#1 multibyte truncation stays valid UTF-8 for json_encode');
+$assertSame(true, strlen($mbCut) <= OutboundDeliveryHelper::MAX_ERROR_LEN * 2, '#1 multibyte string truncated');
+
+// parseOutboundRequest: web, FreeSWITCH, group CPIM, missing fields
+$webReq = OutboundDeliveryHelper::parseOutboundRequest((object)[
+    'from_host' => 'acme.pbx',
+    'extensionUUID' => 'ext-1',
+    'to' => '(206) 555-0100',
+    'contentType' => 'text/plain',
+    'body' => 'Hello + world',
+    'id' => 'msg-1',
+]);
+$assertSame(true, $webReq['ok'], '#1 web payload parsed');
+$assertSame('12065550100', $webReq['to'], '#1 web destination canonicalized');
+$assertSame('Hello + world', $webReq['body'], '#1 literal plus preserved');
+
+$fsReq = OutboundDeliveryHelper::parseOutboundRequest((object)[
+    'from_host' => 'acme.pbx',
+    'extension_uuid' => 'ext-1',
+    'to_user' => '+14255550199',
+    'type' => 'text/plain',
+    '_body' => 'From%20FS%20%2B1',
+    'sip_h_X-Message-ID' => 'fs-msg-1',
+]);
+$assertSame(true, $fsReq['ok'], '#1 FreeSWITCH payload parsed');
+$assertSame('freeswitch', $fsReq['source'], '#1 FreeSWITCH source detected');
+$assertSame('From FS +1', $fsReq['body'], '#1 FreeSWITCH RFC 3986 body decoded');
+
+$groupReq = OutboundDeliveryHelper::parseOutboundRequest((object)[
+    'from_host' => 'acme.pbx',
+    'extensionUUID' => 'ext-1',
+    'to' => '',
+    'contentType' => 'message/cpim',
+    'body' => "Group-UUID: g-1\r\n\r\nbody",
+]);
+$assertSame(true, $groupReq['ok'], '#1 group CPIM payload allowed with empty to');
+
+$assertSame(false, OutboundDeliveryHelper::parseOutboundRequest((object)['extensionUUID' => 'ext-1', 'to' => '12065550100'])['ok'], '#1 missing from_host rejected with 400');
+$assertSame(false, OutboundDeliveryHelper::parseOutboundRequest((object)['from_host' => 'acme.pbx', 'extensionUUID' => 'ext-1', 'to' => ''])['ok'], '#1 missing text/plain to rejected with 400');
+
+// Messages::UpdateStatus with stub DB: matched row returns 200/updated=true; zero rows returns 520/updated=false
+$stubDbOk = new class {
+    public $message = ['code' => '200'];
+    public $lastParams = [];
+    public function select($sql, $params, $type) {
+        $this->lastParams = $params;
+        return ['message_uuid' => $params['message_uuid']];
+    }
+};
+$updOk = Messages::UpdateStatus('m-1', false, 'dom-1', $stubDbOk);
+$assertSame(200, $updOk['statusCode'], '#1 UpdateStatus matched row returns 200');
+$assertSame(true, $updOk['updated'], '#1 UpdateStatus matched row sets updated=true');
+$assertSame('false', $stubDbOk->lastParams['delivered'], '#1 UpdateStatus binds explicit false string for postgres boolean');
+
+$stubDbZero = new class {
+    public $message = ['code' => '200'];
+    public function select($sql, $params, $type) {
+        return false;
+    }
+};
+$updZero = Messages::UpdateStatus('m-missing', false, 'dom-1', $stubDbZero);
+$assertSame(520, $updZero['statusCode'], '#1 UpdateStatus zero-row returns 520');
+$assertSame(false, $updZero['updated'], '#1 UpdateStatus zero-row sets updated=false');
+
 if ($failures > 0) {
     fwrite(STDERR, sprintf("FAILED: %d failures, %d passed\n", $failures, $passed));
     exit(1);
 }
 
-echo sprintf("OK: %d Canonical + AdminRouting + MessageSearch + ThreadLifecycle + EmailReply + UploadHelper + Dashboard assertions passed (PHP %s)\n", $passed, PHP_VERSION);
+echo sprintf("OK: %d Canonical + AdminRouting + MessageSearch + ThreadLifecycle + EmailReply + UploadHelper + Dashboard + OutboundDelivery assertions passed (PHP %s)\n", $passed, PHP_VERSION);

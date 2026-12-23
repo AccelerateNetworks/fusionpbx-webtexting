@@ -5,6 +5,7 @@ require_once __DIR__ . "/../vendor/autoload.php";
 // credentials come from WebtextingSecrets (memory only); they are no longer copied into the session
 require_once __DIR__ . '/../src/Canonical.php';
 require_once __DIR__ . '/../src/WebtextingSecrets.php';
+require_once __DIR__ . '/../src/OutboundDeliveryHelper.php';
 function incoming()
 {
     header("Content-Type: application/json");
@@ -70,34 +71,48 @@ function outgoing_mms(string $from, string $to, array $attachments)
 
 function _send(array $body)
 {
-    AccelerateNetworks::ValidateAccessToken();
-    $client = new GuzzleHttp\Client();
-    $res = $client->request(
-        'POST',
-        "https://sms.callpipe.com/message/send",
-        [
-            'headers' => [
-                'Authorization' => "Bearer " . AccelerateNetworks::AccessToken(),
+    $sourceUrl = "https://sms.callpipe.com/message/send";
+    try {
+        AccelerateNetworks::ValidateAccessToken();
+        $client = new GuzzleHttp\Client([
+            'timeout' => 15,
+            'connect_timeout' => 5,
+        ]);
+        $res = $client->request(
+            'POST',
+            $sourceUrl,
+            [
+                'headers' => [
+                    'Authorization' => "Bearer " . AccelerateNetworks::AccessToken(),
+                ],
+                'http_errors' => false,
+                'json' => $body,
             ],
-            'http_errors' => false,
-            'json' => $body,
-        ],
-    );
-    if ($res->getStatusCode() == 200) {
-        //everything's fine do nothing.
-        $responseBody['statusCode'] = $res->getStatusCode();
-        $responseBody['ReasonPhrase'] = $res->getReasonPhrase();
-        $responseBody['sourceURL'] = "https://sms.callpipe.com/message/send";
-        $responseBody['timestamp'] = date("c");
+        );
+        $statusCode = $res->getStatusCode();
+        $reasonPhrase = $res->getReasonPhrase();
+        $responseBody = [
+            'statusCode' => $statusCode,
+            'ReasonPhrase' => $reasonPhrase,
+            'sourceURL' => $sourceUrl,
+            'timestamp' => date("c"),
+        ];
+        if ($statusCode < 200 || $statusCode >= 300) {
+            $upstreamError = OutboundDeliveryHelper::extractUpstreamError((string)$res->getBody());
+            if ($upstreamError !== '') {
+                $responseBody['error'] = $upstreamError;
+            }
+            error_log("accelerate-networks _send failed: HTTP {$statusCode} {$reasonPhrase}" . ($upstreamError !== '' ? " ({$upstreamError})" : ''));
+        }
         return json_encode($responseBody);
-    } else {
-        error_log("got " . $res->getStatusCode() . " " . $res->getReasonPhrase() . "\n");
-        $responseBody['statusCode'] = $res->getStatusCode();
-        $responseBody['ReasonPhrase'] = $res->getReasonPhrase();
-        $responseBody['sourceURL'] = "https://sms.callpipe.com/message/send";
-        $responseBody['timestamp'] = date("c");
-        error_log("response body: " . print_r($responseBody, true) . "\n");
-        echo (json_encode($responseBody));
-        return json_encode($responseBody);
+    } catch (\Throwable $e) {
+        error_log("accelerate-networks _send exception: " . $e->getMessage());
+        return json_encode([
+            'statusCode' => 504,
+            'ReasonPhrase' => 'Gateway Timeout',
+            'error' => 'Could not reach the messaging gateway. Please try again.',
+            'sourceURL' => $sourceUrl,
+            'timestamp' => date("c"),
+        ]);
     }
 }

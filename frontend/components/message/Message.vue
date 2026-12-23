@@ -150,11 +150,14 @@ export default {
                     <span v-else>{{ downloadFilename || 'click to download' }}</span>
                 </a>
             </p>
-            <div class="d-flex flex-row-reverse text-end" v-if="this.message.direction=='outgoing'">
-                <div class="" >
-                    <i class="fa fa-regular fa-circle-check pl-4 end-0 mr-0 right-0" v-if="this.message.delivered" aria-hidden="true" title="Message Delivered"></i>                
-                    <i class="fa fa-regular fa-circle pl-4 end-0 mr-0 right-0" v-else-if="this.message.delivered == undefined" aria-hidden="true" title="No Status"></i>
-                    <i class="fa fa-regular fa-circle-xmark pl-4 end-0 mr-0 right-0" v-else aria-hidden="true" title="Message Failed to Send"></i>
+            <div class="d-flex flex-row-reverse text-end align-items-center gap-1" v-if="this.message.direction=='outgoing'">
+                <div class="">
+                    <i class="fa fa-regular fa-circle-check pl-4 end-0 mr-0 right-0" v-if="this.message.delivered === true" aria-hidden="true" title="Message Delivered"></i>
+                    <i class="fa fa-regular fa-circle pl-4 end-0 mr-0 right-0" v-else-if="this.message.delivered == undefined" aria-hidden="true" title="Delivery Pending"></i>
+                    <span v-else class="message-delivery-failed" role="status">
+                        <i class="fa fa-regular fa-circle-xmark" aria-hidden="true" title="Message Failed to Send"></i>
+                        Failed to send
+                    </span>
                 </div>
                 <span class="ts" :title="timestampText">{{ timestampText }} </span>
             </div>
@@ -284,6 +287,19 @@ export default {
 .message-attachment-link {
     color: inherit;
     text-decoration: underline;
+}
+
+.message-delivery-failed {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    font-size: 0.74rem;
+    font-weight: 600;
+    color: #ffffff;
+    background-color: rgba(150, 20, 20, 0.85);
+    padding: 0.1rem 0.4rem;
+    border-radius: 0.25rem;
+    margin-left: 0.35rem;
 }
 
 /* MESSAGE STYLES */
