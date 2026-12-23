@@ -10,7 +10,14 @@ final class LocalNumber
     
     public static function Get(string $to): ?LocalNumber
     {
-        $sql = "SELECT v_extensions.extension_uuid, v_extensions.extension, v_domains.domain_uuid, v_domains.domain_name FROM webtexting_destinations,v_extensions, v_domains WHERE webtexting_destinations.phone_number = :to AND webtexting_destinations.domain_uuid = v_domains.domain_uuid AND webtexting_destinations.extension_uuid = v_extensions.extension_uuid";
+        $sql = "SELECT v_extensions.extension_uuid, v_extensions.extension, v_domains.domain_uuid, v_domains.domain_name
+                FROM webtexting_destinations, v_extensions, v_domains
+                WHERE webtexting_destinations.phone_number = :to
+                  AND webtexting_destinations.domain_uuid = v_domains.domain_uuid
+                  AND webtexting_destinations.extension_uuid = v_extensions.extension_uuid
+                  AND v_extensions.domain_uuid = webtexting_destinations.domain_uuid
+                ORDER BY v_extensions.extension_uuid ASC
+                LIMIT 1";
         $parameters['to'] = $to;
         $db = new database;
         $row = $db->select($sql, $parameters, 'row');
