@@ -38,11 +38,12 @@ class UploadHelper
         if (!is_string($raw)) {
             return null;
         }
-        $trimmed = trim($raw);
-        if ($trimmed === '' || strlen($trimmed) > self::MAX_CONTENT_TYPE_LENGTH) {
+        // Check raw input BEFORE trim(), because PHP's trim() strips \0, \r, and \n by default
+        if (strpos($raw, "\0") !== false || preg_match('/[\r\n]/', $raw)) {
             return null;
         }
-        if (preg_match('/[\r\n\0]/', $trimmed)) {
+        $trimmed = trim($raw);
+        if ($trimmed === '' || strlen($trimmed) > self::MAX_CONTENT_TYPE_LENGTH) {
             return null;
         }
         // RFC 6838 type/subtype with optional ; param=value segments (no quotes/control chars)
