@@ -97,7 +97,7 @@ if($conversations){
                                 $threadPreviews[$i]['groupMembers'][$member_index] = 'Me';
                             }
                             else{
-                                $sql = "SELECT v_contacts.contact_uuid, v_contacts.contact_organization, v_contacts.contact_name_given, v_contacts.contact_name_middle, v_contacts.contact_name_family, v_contacts.contact_nickname, v_contacts.contact_title, v_contacts.contact_role FROM v_contact_phones, v_contacts WHERE v_contact_phones.phone_number = :number AND v_contact_phones.domain_uuid = :domain_uuid AND v_contacts.contact_uuid = v_contact_phones.contact_uuid LIMIT 1;";
+                                $sql = "SELECT v_contacts.contact_uuid, v_contacts.contact_organization, v_contacts.contact_name_given, v_contacts.contact_name_middle, v_contacts.contact_name_family, v_contacts.contact_nickname, v_contacts.contact_title, v_contacts.contact_role FROM v_contact_phones, v_contacts WHERE v_contact_phones.domain_uuid = :domain_uuid AND v_contacts.contact_uuid = v_contact_phones.contact_uuid AND (v_contact_phones.phone_number = :number OR (length(regexp_replace(:number, '\D', '', 'g')) >= 10 AND length(regexp_replace(v_contact_phones.phone_number, '\D', '', 'g')) >= 10 AND right(regexp_replace(v_contact_phones.phone_number, '\D', '', 'g'), 10) = right(regexp_replace(:number, '\D', '', 'g'), 10))) LIMIT 1;";
                                 $parameters['number'] = $member;
                                 $parameters['domain_uuid'] = $domain_uuid;
                                 $contact = $database->select($sql, $parameters, 'row');
@@ -154,9 +154,17 @@ if($conversations){
                         WHERE webtexting_threads.domain_uuid = :domain_uuid
                         AND webtexting_threads.domain_uuid = v_contacts.domain_uuid
                         AND v_contact_phones.contact_uuid = v_contacts.contact_uuid
-                        AND v_contact_phones.phone_number = :phone_number
+                        AND webtexting_threads.remote_number = :phone_number
                         AND webtexting_threads.local_number = :own_number
-                        AND webtexting_threads.remote_number = v_contact_phones.phone_number;";
+                        AND (
+                            v_contact_phones.phone_number = webtexting_threads.remote_number
+                            OR (
+                                length(regexp_replace(webtexting_threads.remote_number, '\D', '', 'g')) >= 10
+                                AND length(regexp_replace(v_contact_phones.phone_number, '\D', '', 'g')) >= 10
+                                AND right(regexp_replace(v_contact_phones.phone_number, '\D', '', 'g'), 10)
+                                    = right(regexp_replace(webtexting_threads.remote_number, '\D', '', 'g'), 10)
+                            )
+                        );";
                 $parameters['domain_uuid'] = $domain_uuid;
                 $parameters['phone_number'] = $conversation['remote_number'];
                 $parameters['own_number'] = $ownNumber;
@@ -164,13 +172,13 @@ if($conversations){
                 unset($parameters);
     
                 if($solo){
-                        $usedNumbers[$solo['phone_number']] = true;
-                        $threadPreviews[$i]['remoteNumber'] = $solo['phone_number'];
-                        $threadPreviews[$i]['displayName']= $solo['phone_number'];
+                        $usedNumbers[$solo['remote_number']] = true;
+                        $threadPreviews[$i]['remoteNumber'] = $solo['remote_number'];
+                        $threadPreviews[$i]['displayName']= $solo['remote_number'];
                         $threadPreviews[$i]['contactEditLink'] = WebtextingContacts::editLink($solo['contact_uuid']);
                         $threadPreviews[$i]['threadUUID'] = $solo['thread_uuid'];
 
-                        $threadPreviews[$i]['link'] = "thread.php?extension_uuid=".$extension['extension_uuid']."&number=".$solo['phone_number'];
+                        $threadPreviews[$i]['link'] = "thread.php?extension_uuid=".$extension['extension_uuid']."&number=".$solo['remote_number'];
                         $threadPreviews[$i]['ownNumber'] = $ownNumber;
                         $threadPreviews[$i]['timestamp'] = $solo['last_message'];
                         $name_parts = array();
@@ -200,7 +208,7 @@ if($conversations){
                         }
                         if (sizeof($name_parts) > 0) {
                             $threadPreviews[$i]['displayName'] = implode(" ", $name_parts);
-                            $contacts[$solo['phone_number']] = $threadPreviews[$i]['displayName'] ;
+                            $contacts[$solo['remote_number']] = $threadPreviews[$i]['displayName'] ;
                         }
                         $threadPreviews[$i]['groupUUID'] = null;
                         $threadPreviews[$i]['groupMembers'] = null;    

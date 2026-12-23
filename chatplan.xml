@@ -11,6 +11,14 @@
                 </condition>
         </extension>
 
+        <!-- Never loop an unmatched carrier-originated inbound message back out to the carrier -->
+        <extension name="inbound_fallback_drop">
+                <condition field="inbound" expression="^true$">
+                        <action application="set" data="final_delivery=true" inline="true"/>
+                        <action application="stop"/>
+                </condition>
+        </extension>
+
         <!-- All outbound: PSTN, short extensions, short codes -->
         <extension name="outbound">
                 <condition field="to" expression="^(.+)$">

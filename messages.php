@@ -1,5 +1,6 @@
 <?php
 require_once __DIR__ . "/vendor/autoload.php";
+require_once __DIR__ . '/src/Canonical.php';
 require_once "root.php";
 require_once "resources/require.php";
 require_once "resources/check_auth.php";
@@ -27,7 +28,7 @@ if ($_GET['group']) {
     $parameters['group_uuid'] = $_GET['group'];
 } else if ($_GET['number']) {
     $sql .= " AND ((from_number = :number OR to_number = :number) AND group_uuid IS NULL) ";
-    $parameters['number'] = $_GET['number'];
+    $parameters['number'] = Canonical::wire($_GET['number']);
 }
 if ($_GET['older_than']) {
     $sql .= " AND start_stamp < (SELECT start_stamp FROM webtexting_messages WHERE message_uuid = :older_than)";

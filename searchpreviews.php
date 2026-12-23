@@ -53,10 +53,18 @@ FROM webtexting_threads,v_contacts , v_contact_phones
 WHERE webtexting_threads.domain_uuid = :domain_uuid
 AND webtexting_threads.domain_uuid = v_contacts.domain_uuid
 AND v_contact_phones.contact_uuid = v_contacts.contact_uuid
-AND webtexting_threads.remote_number = v_contact_phones.phone_number
+AND (
+    webtexting_threads.remote_number = v_contact_phones.phone_number
+    OR (
+        length(regexp_replace(webtexting_threads.remote_number, '\D', '', 'g')) >= 10
+        AND length(regexp_replace(v_contact_phones.phone_number, '\D', '', 'g')) >= 10
+        AND right(regexp_replace(v_contact_phones.phone_number, '\D', '', 'g'), 10)
+            = right(regexp_replace(webtexting_threads.remote_number, '\D', '', 'g'), 10)
+    )
+)
 AND (LOWER(CONCAT(v_contacts.contact_organization , ' ' ,v_contacts.contact_name_given , ' ' , v_contacts.contact_name_middle , 
             ' ' , v_contacts.contact_name_family , ' ' , v_contacts.contact_nickname, ' ', v_contacts.contact_title, ' ', 
-            v_contacts.contact_role) ) LIKE  LOWER('%'||:query_string||'%' )  or v_contact_phones.phone_number LIKE '%'||:query_string||'%') ;";
+            v_contacts.contact_role) ) LIKE  LOWER('%'||:query_string||'%' )  or v_contact_phones.phone_number LIKE '%'||:query_string||'%' or webtexting_threads.remote_number LIKE '%'||:query_string||'%') ;";
 $parameters['domain_uuid'] = $domain_uuid;
 $parameters['query_string'] = $query_string;
 $solo_conversations = $database->select($sql, $parameters, 'all');
@@ -64,13 +72,13 @@ unset($parameters);
 $z = 0;
 if($solo_conversations){
     foreach ($solo_conversations as $solo) {
-        $usedNumbers[$solo['phone_number']] = true;
-        $threadPreviews[$z]['remoteNumber'] = $solo['phone_number'];
-        $threadPreviews[$z]['displayName']= $solo['phone_number'];
+        $usedNumbers[$solo['remote_number']] = true;
+        $threadPreviews[$z]['remoteNumber'] = $solo['remote_number'];
+        $threadPreviews[$z]['displayName']= $solo['remote_number'];
         $threadPreviews[$z]['contactEditLink'] = WebtextingContacts::editLink($solo['contact_uuid']);
         $threadPreviews[$z]['threadUUID'] = $solo['thread_uuid'];
 
-        $threadPreviews[$z]['link'] = "thread.php?extension_uuid=".$extension['extension_uuid']."&number=".$solo['phone_number'];
+        $threadPreviews[$z]['link'] = "thread.php?extension_uuid=".$extension['extension_uuid']."&number=".$solo['remote_number'];
         $threadPreviews[$z]['ownNumber'] = $ownNumber;
         $threadPreviews[$z]['timestamp'] = $solo['last_message'];
         $name_parts = array();
@@ -100,7 +108,7 @@ if($solo_conversations){
         }
         if (sizeof($name_parts) > 0) {
             $threadPreviews[$z]['displayName'] = implode(" ", $name_parts);
-            $contacts[$solo['phone_number']] = $threadPreviews[$z]['displayName'] ;
+            $contacts[$solo['remote_number']] = $threadPreviews[$z]['displayName'] ;
         }
         $z++;
     }
@@ -146,7 +154,7 @@ if($groups){
                 $threadPreviews[$z]['groupMembers'][$member_index] = 'Me';
             }
             else{
-                $sql = "SELECT v_contacts.contact_uuid, v_contacts.contact_organization, v_contacts.contact_name_given, v_contacts.contact_name_middle, v_contacts.contact_name_family, v_contacts.contact_nickname, v_contacts.contact_title, v_contacts.contact_role FROM v_contact_phones, v_contacts WHERE v_contact_phones.phone_number = :number AND v_contact_phones.domain_uuid = :domain_uuid AND v_contacts.contact_uuid = v_contact_phones.contact_uuid LIMIT 1;";
+                $sql = "SELECT v_contacts.contact_uuid, v_contacts.contact_organization, v_contacts.contact_name_given, v_contacts.contact_name_middle, v_contacts.contact_name_family, v_contacts.contact_nickname, v_contacts.contact_title, v_contacts.contact_role FROM v_contact_phones, v_contacts WHERE v_contact_phones.domain_uuid = :domain_uuid AND v_contacts.contact_uuid = v_contact_phones.contact_uuid AND (v_contact_phones.phone_number = :number OR (length(regexp_replace(:number, '\D', '', 'g')) >= 10 AND length(regexp_replace(v_contact_phones.phone_number, '\D', '', 'g')) >= 10 AND right(regexp_replace(v_contact_phones.phone_number, '\D', '', 'g'), 10) = right(regexp_replace(:number, '\D', '', 'g'), 10))) LIMIT 1;";
                 $parameters['number'] = $member;
                 $parameters['domain_uuid'] = $domain_uuid;
                 $contact = $database->select($sql, $parameters, 'row');

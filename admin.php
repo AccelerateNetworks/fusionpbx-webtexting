@@ -5,7 +5,8 @@ require_once "resources/check_auth.php";
 require_once "resources/header.php";
 require_once "resources/paging.php";
 require_once __DIR__."/vendor/autoload.php";
-require_once __DIR__ . "/src/WebtextingSecrets.php";
+require_once __DIR__ . '/src/Canonical.php';
+require_once __DIR__ . '/src/WebtextingSecrets.php';
 
 if(!if_group('superadmin')) {
     echo "access denied";
@@ -20,12 +21,13 @@ $database = new database;
 
 switch($_POST['fix']) {
     case "inbound_webhook_url":
-        AccelerateNetworks::RegisterInboundRouting($_POST['number'], $desiredWebhookURL);
-        message::add("added SMS destination for ".$_POST['number']);
+        $inboundNumber = Canonical::wire($_POST['number'] ?? null);
+        AccelerateNetworks::RegisterInboundRouting($inboundNumber, $desiredWebhookURL);
+        message::add("added SMS destination for ".$inboundNumber);
         break;
     case "sms_enable":
         $sql = "UPDATE webtexting_destinations SET phone_number = :phone_number WHERE extension_uuid = :extension_uuid AND domain_uuid = :domain_uuid RETURNING *";
-        $parameters['phone_number'] = $_POST['phone_number'];
+        $parameters['phone_number'] = Canonical::wire($_POST['phone_number']);
         $parameters['extension_uuid'] = $_POST['extension_uuid'];
         $parameters['domain_uuid'] = $domain_uuid;
         if($database->select($sql, $parameters, 'row')) {

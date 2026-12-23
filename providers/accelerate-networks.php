@@ -3,7 +3,8 @@ require_once "root.php";
 require_once "resources/require.php";
 require_once __DIR__ . "/../vendor/autoload.php";
 // credentials come from WebtextingSecrets (memory only); they are no longer copied into the session
-require_once __DIR__ . "/../src/WebtextingSecrets.php";
+require_once __DIR__ . '/../src/Canonical.php';
+require_once __DIR__ . '/../src/WebtextingSecrets.php';
 function incoming()
 {
     header("Content-Type: application/json");
@@ -32,9 +33,12 @@ function incoming()
         die();
     }
 
+    $from = Canonical::wire($body->{'From'} ?? null);
+    $to = Canonical::wire($body->{'To'} ?? null);
+
     $success = false;
     if ($body->{'MessageType'} == "0") {
-        $success = Messages::IncomingSMS($body->{'From'}, $body->{'To'}, $body->{'Content'});
+        $success = Messages::IncomingSMS($from, $to, $body->{'Content'});
     } else {
         // `Content` is a comma-separated filename list aligned with `MediaURLs` by index
         // (e.g. "part-003.txt,part-002.mp4,part-001.SMIL,"). Usually has a trailing comma.
@@ -42,7 +46,8 @@ function incoming()
             array_map('trim', explode(',', $body->{'Content'} ?? '')),
             fn($f) => $f !== ''
         ));
-        $success = Messages::IncomingMMS($body->{'From'}, $body->{'To'}, $body->{'MediaURLs'}, $filenames, $body->{'AdditionalRecipients'});
+        $additionalRecipients = Canonical::wireList($body->{'AdditionalRecipients'} ?? null);
+        $success = Messages::IncomingMMS($from, $to, $body->{'MediaURLs'}, $filenames, $additionalRecipients);
     }
 
     if ($success) {

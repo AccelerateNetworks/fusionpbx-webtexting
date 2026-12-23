@@ -1,5 +1,6 @@
 <?php
 require_once 'vendor/autoload.php';
+require_once __DIR__ . '/src/Canonical.php';
 use Minishlink\WebPush\VAPID;
 
 require_once "root.php";
@@ -57,7 +58,7 @@ $parameters['domain_uuid'] = $domain_uuid;
 $parameters['extension_uuid'] = $body->extension_uuid;
 if($body->remote_identifier) {
     $sql .= "(remote_identifier = :remote_identifier OR remote_identifier IS NULL)";
-    $parameters['remote_identifier'] = $body->remote_identifier;
+    $parameters['remote_identifier'] = Canonical::wire($body->remote_identifier);
 } else {
     $sql .= "remote_identifier IS NULL";
 }
@@ -82,7 +83,7 @@ if($body->{'state'} == "on" && !$subscriptions) { // enabled notifications
     $parameters['client_uuid'] = $client_uuid;
     $parameters['domain_uuid'] = $domain_uuid;
     $parameters['extension_uuid'] = $body->{'extension_uuid'};
-    $parameters['remote_identifier'] = $body->{'remote_identifier'};
+    $parameters['remote_identifier'] = Canonical::wire($body->{'remote_identifier'});
     $database = new database;
     $subscriptions = $database->select($sql, $parameters, 'row');
     unset($parameters);
