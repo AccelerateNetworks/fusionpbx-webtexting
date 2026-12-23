@@ -6,6 +6,7 @@ require_once __DIR__ . '/../src/AccelerateNetworks.php';
 require_once __DIR__ . '/../src/MessageSearchHelper.php';
 require_once __DIR__ . '/../src/ThreadLifecycleHelper.php';
 require_once __DIR__ . '/../src/EmailReplyHelper.php';
+require_once __DIR__ . '/../src/UploadHelper.php';
 
 $raw = file_get_contents(__DIR__ . '/vectors/numbers.json');
 if ($raw === false) {
@@ -259,9 +260,29 @@ $erTooLong = EmailReplyHelper::validatePayload([
 ]);
 $assertSame(false, $erTooLong['ok'], '#69 oversized Content rejected');
 
+// ---- #61 UploadHelper filename & MIME Content-Type sanitization ----
+$assertSame('x.vcf', UploadHelper::sanitizeFilename('../../x.vcf'), '#61 unix path traversal stripped');
+$assertSame('b.vcf', UploadHelper::sanitizeFilename('a\\b.vcf'), '#61 windows backslash traversal stripped');
+$assertSame('my_card_1_.vcf', UploadHelper::sanitizeFilename('  my card (1).vcf  '), '#61 spaces and parens collapsed cleanly');
+$assertSame('Jos_N_ez.vcf', UploadHelper::sanitizeFilename('José Núñez.vcf'), '#61 non-ASCII characters sanitized safely');
+$assertSame('attachment.bin', UploadHelper::sanitizeFilename('..', 'attachment.bin'), '#61 dot-dot falls back');
+$assertSame('attachment.bin', UploadHelper::sanitizeFilename('.', 'attachment.bin'), '#61 single dot falls back');
+$assertSame('attachment.bin', UploadHelper::sanitizeFilename('   ', 'attachment.bin'), '#61 empty falls back');
+$assertSame('file.bin', UploadHelper::sanitizeFilename('...___...'), '#61 only dots/underscores falls back');
+$longName = str_repeat('a', 250) . '.vcf';
+$assertSame(UploadHelper::MAX_FILENAME_LENGTH, strlen(UploadHelper::sanitizeFilename($longName)), '#61 filename capped at 200 bytes');
+
+$assertSame('text/vcard; charset=utf-8', UploadHelper::normalizeContentType('Text/VCard; charset=UTF-8'), '#61 vCard MIME normalized');
+$assertSame('image/jpeg', UploadHelper::normalizeContentType('image/jpeg'), '#61 image/jpeg accepted');
+$assertSame(null, UploadHelper::normalizeContentType("text/vcard\r\nX-Injected: 1"), '#61 CRLF injection rejected');
+$assertSame(null, UploadHelper::normalizeContentType("text/vcard\0"), '#61 NUL byte rejected');
+$assertSame(null, UploadHelper::normalizeContentType('not-a-mime'), '#61 malformed MIME rejected');
+$assertSame(null, UploadHelper::normalizeContentType(''), '#61 empty MIME returns null');
+$assertSame(null, UploadHelper::normalizeContentType(12345), '#61 non-string MIME returns null');
+
 if ($failures > 0) {
     fwrite(STDERR, sprintf("FAILED: %d failures, %d passed\n", $failures, $passed));
     exit(1);
 }
 
-echo sprintf("OK: %d Canonical + AdminRouting + MessageSearch + ThreadLifecycle + EmailReply assertions passed (PHP %s)\n", $passed, PHP_VERSION);
+echo sprintf("OK: %d Canonical + AdminRouting + MessageSearch + ThreadLifecycle + EmailReply + UploadHelper assertions passed (PHP %s)\n", $passed, PHP_VERSION);

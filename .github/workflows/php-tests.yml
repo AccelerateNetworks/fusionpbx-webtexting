@@ -18,7 +18,7 @@ jobs:
           for f in src/Canonical.php src/WebtextingSecrets.php src/WebtextingContacts.php \
                    src/AccelerateNetworks.php src/S3Helper.php src/Messages.php \
                    src/CPIM.php src/MessageSearchHelper.php src/ThreadLifecycleHelper.php \
-                   src/EmailReplyHelper.php src/LocalNumber.php \
+                   src/EmailReplyHelper.php src/LocalNumber.php src/UploadHelper.php \
                    tests/CanonicalTest.php tests/run_canonical_tests.php \
                    providers/accelerate-networks.php \
                    app_config.php app_defaults.php \

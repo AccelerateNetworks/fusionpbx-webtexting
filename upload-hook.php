@@ -2,6 +2,7 @@
 declare(strict_types=1);
 
 require_once __DIR__."/vendor/autoload.php";  // composer: aws-sdk, guzzle, classmap autoload of src/ (S3Helper, etc.)
+require_once __DIR__."/src/UploadHelper.php";
 require_once "root.php";                       // FusionPBX: sets DOCUMENT_ROOT + adds /var/www/fusionpbx to include_path
 require_once "resources/require.php";          // FusionPBX core: database class, uuid() helper, session bootstrap
 
@@ -173,13 +174,7 @@ echo xmlwriter_output_memory($xw);
 
 function upload_hook_sanitize_filename(string $raw): string
 {
-    $base = basename($raw);
-    $clean = preg_replace('/[^A-Za-z0-9._-]+/', '_', $base);
-    $clean = trim((string)$clean, '._');
-    if ($clean === '') {
-        return 'file.bin';
-    }
-    return substr($clean, 0, 200);
+    return UploadHelper::sanitizeFilename($raw, 'file.bin');
 }
 
 function upload_hook_content_type_allowed(string $type): bool

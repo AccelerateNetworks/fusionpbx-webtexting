@@ -9,10 +9,19 @@ import {v4 as uuidv4} from 'uuid';
 import { normalizeOutboundNumber } from "../../lib/phoneSearch";
 import { saveDraft, loadDraft, clearDraft } from "../../lib/drafts";
 import { isTemplateEnabled } from "../../lib/loadTemplates";
+import {
+  buildVCard30,
+  ContactCardProfile,
+  emptyContactCard,
+  isVCardAttachment,
+  loadContactCard,
+  saveContactCard,
+} from "../../lib/vcard";
 
 type PendingAttachment = {
   file: File;
   previewURL: string;
+  signedDownloadURL: string;
   progress: number;
   upload: Promise<void>;
   uploadedURL: string;
@@ -53,7 +62,11 @@ export default {
     templatesLoading: boolean;
     templatesError: string;
     isSendingNewMessage: boolean;
+    vcardPanelOpen: boolean;
+    vcardError: string;
+    vcardForm: ContactCardProfile;
     _windowClickHandler: ((event: MouseEvent) => void) | null;
+    _windowKeydownHandler: ((event: KeyboardEvent) => void) | null;
     _handlers: Record<string, any>;
     _switchingConversation: boolean;
   } {
@@ -65,7 +78,11 @@ export default {
       templatesLoading: false,
       templatesError: "",
       isSendingNewMessage: false,
+      vcardPanelOpen: false,
+      vcardError: "",
+      vcardForm: emptyContactCard(),
       _windowClickHandler: null,
+      _windowKeydownHandler: null,
       _handlers: {},
       _switchingConversation: false,
     };
@@ -86,6 +103,10 @@ export default {
       if (oldKey) {
         saveDraft(this.effectiveExtensionUUID, oldKey, this.enteredText);
       }
+      this.clearPendingAttachments();
+      this.vcardPanelOpen = false;
+      this.vcardError = "";
+      this.vcardForm = emptyContactCard(this.ownNumber || "");
       this._switchingConversation = true;
       this.enteredText = newKey ? loadDraft(this.effectiveExtensionUUID, newKey) : "";
       this.$nextTick(() => {
@@ -200,7 +221,7 @@ export default {
             if (this.groupUUID) {
               cpim.headers["Group-UUID"] = this.groupUUID;
             }
-            cpim.previewURL = attachment.previewURL;
+            cpim.previewURL = attachment.previewURL || attachment.signedDownloadURL || "";
 
             let message = this.getMessageData(normalizedTo || undefined);
             message.cpim = cpim;
@@ -339,7 +360,7 @@ export default {
           if (resolvedGroupUUID) {
             cpim.headers["Group-UUID"] = resolvedGroupUUID;
           }
-          cpim.previewURL = attachment.previewURL;
+          cpim.previewURL = attachment.previewURL || attachment.signedDownloadURL || "";
 
           const attachmentMsg = this.getMessageData(preValidatedTo || undefined);
           attachmentMsg.cpim = cpim;
@@ -379,43 +400,102 @@ export default {
       //console.log(e.target.files);
       if (this.verifyValidLocation()) {
         const target = e.target as HTMLInputElement;
-        //console.log(target);
+        if (!target.files) {
+          return;
+        }
         for (const file of target.files) {
-          if (verifyFileSize(file)) {
-            const a: PendingAttachment = {
-              file: file,
-              previewURL: URL.createObjectURL(file),
-              progress: 0,
-              upload: null,
-              uploadedURL: null,
-            };
-            a.upload = this.uploadAttachment(a);
-            this.pendingAttachments.push(a);
-          } else {
-            alert(
-              `The selected file is too large. We cannot send files bigger than ${
-                MAXFILESIZE / 1000
-              }kB.`
-            );
-          }
+          this.attachPendingAttachment(file);
         }
       } else {
         //alert('Attachments not supported for new conversations at this time.')
       }
     },
+    clearPendingAttachments() {
+      for (const attachment of this.pendingAttachments) {
+        if (attachment?.previewURL && typeof URL.revokeObjectURL === "function") {
+          URL.revokeObjectURL(attachment.previewURL);
+        }
+      }
+      this.pendingAttachments = [];
+    },
     removeAttachment(attachment: PendingAttachment) {
       let position = this.pendingAttachments.indexOf(attachment);
-      //console.log("[Sendbox.removeAttachment] Removing attachment", position, attachment);
-      this.pendingAttachments.splice(position, 1);
+      if (position >= 0) {
+        this.pendingAttachments.splice(position, 1);
+      }
+      if (attachment?.previewURL && typeof URL.revokeObjectURL === "function") {
+        URL.revokeObjectURL(attachment.previewURL);
+      }
+    },
+    isImageFile(file: File | null | undefined): boolean {
+      return Boolean(file?.type?.toLowerCase().startsWith("image/"));
+    },
+    isImageAttachment(attachment: PendingAttachment): boolean {
+      return this.isImageFile(attachment?.file);
+    },
+    isVCardPending(attachment: PendingAttachment): boolean {
+      return isVCardAttachment(attachment?.file?.type, attachment?.file?.name);
+    },
+    closeVCardPanel(restoreFocus = false) {
+      this.vcardPanelOpen = false;
+      this.vcardError = "";
+      if (restoreFocus) {
+        this.$nextTick(() => {
+          const btn = this.$refs.vcardButton as HTMLButtonElement | undefined;
+          if (btn && typeof btn.focus === "function") {
+            btn.focus();
+          }
+        });
+      }
+    },
+    toggleVCardPanel() {
+      if (this.vcardPanelOpen) {
+        this.closeVCardPanel(true);
+        return;
+      }
+      this.vcardError = "";
+      this.vcardForm = loadContactCard(this.effectiveExtensionUUID, this.ownNumber || "");
+      this.vcardPanelOpen = true;
+      this.$nextTick(() => {
+        const firstInput = this.$refs.vcardFullNameInput as HTMLInputElement | undefined;
+        if (firstInput && typeof firstInput.focus === "function") {
+          firstInput.focus();
+        }
+      });
+    },
+    attachContactCard() {
+      this.vcardError = "";
+      const built = buildVCard30(this.vcardForm);
+      if (built.ok === false) {
+        this.vcardError = built.error;
+        return;
+      }
+      saveContactCard(this.effectiveExtensionUUID, { ...this.vcardForm });
+      // Replace any existing pending vCard so clicking Attach twice does not send duplicate cards
+      const existingVCards = this.pendingAttachments.filter((a) => this.isVCardPending(a));
+      for (const oldCard of existingVCards) {
+        this.removeAttachment(oldCard);
+      }
+      const file = new File([built.vcard], built.filename, { type: "text/vcard" });
+      this.attachPendingAttachment(file);
+      this.closeVCardPanel(true);
     },
     async uploadAttachment(attachment: PendingAttachment): Promise<void> {
       if (!this.verifyValidLocation()) {
         return;
       }
       try {
+        const uploadContentType = isVCardAttachment(attachment.file.type, attachment.file.name)
+          ? "text/vcard; charset=utf-8"
+          : (attachment.file.type || undefined);
+        const payload: Record<string, string> = { filename: attachment.file.name };
+        if (uploadContentType) {
+          payload.content_type = uploadContentType;
+        }
         const initResp = await fetch("upload.php", {
           method: "POST",
-          body: JSON.stringify({ filename: attachment.file.name }),
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
         });
         if (!initResp.ok) {
           console.log("[Sendbox.uploadAttachment] upload.php failed:", initResp.status);
@@ -428,8 +508,13 @@ export default {
           return;
         }
 
+        const putHeaders: Record<string, string> = {};
+        if (typeof uploadTarget.content_type === "string" && uploadTarget.content_type) {
+          putHeaders["Content-Type"] = uploadTarget.content_type;
+        }
         const putResp = await fetch(uploadTarget.upload_url, {
           method: "PUT",
+          headers: Object.keys(putHeaders).length > 0 ? putHeaders : undefined,
           body: await attachment.file.arrayBuffer(),
         });
         if (!putResp.ok) {
@@ -439,6 +524,9 @@ export default {
         }
 
         attachment.uploadedURL = uploadTarget.download_url;
+        attachment.signedDownloadURL = typeof uploadTarget.signed_download_url === "string"
+          ? uploadTarget.signed_download_url
+          : "";
         attachment.progress = 100;
       } catch (err) {
         console.log("[Sendbox.uploadAttachment] Upload error:", err);
@@ -457,14 +545,18 @@ export default {
     },
     attachPendingAttachment(file: File) {
       if (verifyFileSize(file)) {
+        const previewURL =
+          this.isImageFile(file) && typeof URL.createObjectURL === "function"
+            ? URL.createObjectURL(file)
+            : "";
         const a: PendingAttachment = {
           file: file,
-          previewURL: URL.createObjectURL(file),
+          previewURL: previewURL,
+          signedDownloadURL: "",
           progress: 0,
           upload: null,
           uploadedURL: null,
         };
-        console.log(a);
         a.upload = this.uploadAttachment(a);
         this.pendingAttachments.push(a);
       } else {
@@ -549,6 +641,13 @@ export default {
     };
     window.addEventListener("click", this._windowClickHandler);
 
+    this._windowKeydownHandler = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && this.vcardPanelOpen) {
+        this.closeVCardPanel(true);
+      }
+    };
+    window.addEventListener("keydown", this._windowKeydownHandler);
+
     const onDropup = (payload: string) => {
       const text = typeof payload === "string" ? payload : "";
       if (this.enteredText.trim().length === 0) {
@@ -579,6 +678,9 @@ export default {
     };
     const onThreadMutated = (payload: { key?: string; action?: string }) => {
       if (payload?.action === "delete" && payload.key && payload.key === this.draftConversationKey) {
+        this.clearPendingAttachments();
+        this.vcardPanelOpen = false;
+        this.vcardError = "";
         this._switchingConversation = true;
         this.enteredText = "";
         clearDraft(this.effectiveExtensionUUID, payload.key);
@@ -598,12 +700,17 @@ export default {
     }
   },
   beforeUnmount() {
+    this.clearPendingAttachments();
     if (this.draftConversationKey) {
       saveDraft(this.effectiveExtensionUUID, this.draftConversationKey, this.enteredText);
     }
     if (this._windowClickHandler) {
       window.removeEventListener("click", this._windowClickHandler);
       this._windowClickHandler = null;
+    }
+    if (this._windowKeydownHandler) {
+      window.removeEventListener("keydown", this._windowKeydownHandler);
+      this._windowKeydownHandler = null;
     }
     for (const [evt, fn] of Object.entries(this._handlers)) {
       emitter.off(evt, fn);
@@ -615,23 +722,70 @@ export default {
 
 <template>
   <div class="sendbox-container">
+    <div
+      v-if="vcardPanelOpen"
+      class="vcard-panel"
+      role="dialog"
+      aria-label="Share contact card (vCard)"
+      @keydown.esc.stop="closeVCardPanel(true)"
+    >
+      <div class="vcard-panel-header">
+        <strong><span class="fas fa-address-card fa-fw" aria-hidden="true"></span> Share Contact Card (.vcf)</strong>
+        <button
+          type="button"
+          class="vcard-panel-close"
+          aria-label="Close contact card form"
+          @click="closeVCardPanel(true)"
+        >
+          &times;
+        </button>
+      </div>
+      <div v-if="vcardError" class="vcard-panel-error" role="alert">{{ vcardError }}</div>
+      <form @submit.prevent="attachContactCard" novalidate>
+        <div class="vcard-panel-grid">
+          <input ref="vcardFullNameInput" v-model="vcardForm.fullName" type="text" autocomplete="name" class="form-control form-control-sm" placeholder="Full name (or company below)" aria-label="Full name" maxlength="120" />
+          <input v-model="vcardForm.organization" type="text" autocomplete="organization" class="form-control form-control-sm" placeholder="Company / Organization" aria-label="Company or Organization" maxlength="120" />
+          <input v-model="vcardForm.title" type="text" autocomplete="organization-title" class="form-control form-control-sm" placeholder="Job title" aria-label="Job title" maxlength="100" />
+          <input v-model="vcardForm.phone" type="tel" autocomplete="tel" class="form-control form-control-sm" placeholder="Phone number" aria-label="Phone number" maxlength="40" />
+          <input v-model="vcardForm.email" type="email" autocomplete="email" class="form-control form-control-sm" placeholder="Email address" aria-label="Email address" maxlength="160" />
+          <input v-model="vcardForm.website" type="text" autocomplete="url" class="form-control form-control-sm" placeholder="Website (https://...)" aria-label="Website" maxlength="200" />
+          <input v-model="vcardForm.address" type="text" autocomplete="street-address" class="form-control form-control-sm vcard-panel-wide" placeholder="Street address" aria-label="Street address" maxlength="200" />
+          <input v-model="vcardForm.note" type="text" class="form-control form-control-sm vcard-panel-wide" placeholder="Note (optional)" aria-label="Note" maxlength="250" />
+        </div>
+        <div class="vcard-panel-actions">
+          <button type="button" class="btn btn-sm btn-secondary" @click="closeVCardPanel(true)">Cancel</button>
+          <button type="submit" class="btn btn-sm btn-primary">
+            Attach Contact Card (.vcf)
+          </button>
+        </div>
+      </form>
+    </div>
     <div class="attachment-previews">
       <div
         class="attachment-preview-wrapper"
         v-for="attachment,key in pendingAttachments"
-                      :key="key"
-
+        :key="key"
       >
         <img
-        
+          v-if="attachment.previewURL && isImageAttachment(attachment)"
           :src="attachment.previewURL"
-          v-if="attachment.previewURL"
           class="attachment-preview-img"
         />
-        <span
-          class="fas fa-trash fa-fw remove-attachment-btn"
-          v-on:click="removeAttachment(attachment)"
-        ></span>
+        <div v-else class="attachment-file-chip" :title="attachment.file?.name">
+          <span
+            :class="isVCardPending(attachment) ? 'fas fa-address-card fa-fw' : 'fas fa-file fa-fw'"
+            aria-hidden="true"
+          ></span>
+          <span class="attachment-file-name">{{ attachment.file?.name || 'Attachment' }}</span>
+        </div>
+        <button
+          type="button"
+          class="remove-attachment-btn"
+          aria-label="Remove attachment"
+          @click="removeAttachment(attachment)"
+        >
+          <span class="fas fa-trash fa-fw" aria-hidden="true"></span>
+        </button>
         <span class="attachment-upload-progress"
           >{{ attachment.progress }}%</span
         >
@@ -654,11 +808,24 @@ export default {
           v-if="location === 'Conversation' || location === 'New-Message'"
           for="attachment-upload"
           class="btn btn-attach"
+          title="Attach file"
         >
           <span
             class="fas fa-paperclip fa-fw"
           ></span>
         </label>
+        <button
+          v-if="location === 'Conversation' || location === 'New-Message'"
+          ref="vcardButton"
+          type="button"
+          class="btn btn-vcard"
+          :aria-expanded="vcardPanelOpen ? 'true' : 'false'"
+          aria-label="Attach my contact card (vCard)"
+          title="Attach my contact card (vCard)"
+          @click="toggleVCardPanel"
+        >
+          <span class="fas fa-address-card fa-fw" aria-hidden="true"></span>
+        </button>
         <input
           v-if="location === 'Conversation' || location === 'New-Message'"
           type="file"
@@ -798,8 +965,14 @@ export default {
 
 .remove-attachment-btn {
   position: absolute;
-  top: 1em;
-  right: 1em;
+  top: 0.65em;
+  right: 0.65em;
+  border: none;
+  background: rgba(0, 0, 0, 0.45);
+  color: #fff;
+  border-radius: 0.25rem;
+  padding: 0.2rem 0.35rem;
+  cursor: pointer;
 }
 
 .attachment-upload-progress {
@@ -850,5 +1023,90 @@ export default {
 
 .show {
   display: block;
+}
+
+.vcard-panel {
+  border: 1px solid #c9d9e8;
+  border-radius: 0.4rem;
+  background-color: #f8fbff;
+  padding: 0.6rem 0.75rem;
+  margin-bottom: 0.45rem;
+  max-height: 55vh;
+  overflow-y: auto;
+}
+
+.vcard-panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 0.45rem;
+  font-size: 0.9rem;
+  color: #1f5c8f;
+}
+
+.vcard-panel-close {
+  border: none;
+  background: transparent;
+  font-size: 1.2rem;
+  line-height: 1;
+  color: #555;
+  cursor: pointer;
+}
+
+.vcard-panel-error {
+  margin-bottom: 0.4rem;
+  padding: 0.3rem 0.5rem;
+  border-radius: 0.25rem;
+  background-color: #fde8e8;
+  color: #8b1e1e;
+  font-size: 0.82rem;
+}
+
+.vcard-panel-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.4rem;
+}
+
+.vcard-panel-wide {
+  grid-column: 1 / -1;
+}
+
+.vcard-panel-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.4rem;
+  margin-top: 0.5rem;
+}
+
+.attachment-file-chip {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.3rem;
+  width: 100%;
+  height: 100%;
+  padding: 0.5rem;
+  background-color: #eef5fc;
+  border: 1px solid #c9d9e8;
+  border-radius: 0.4rem;
+  color: #1f5c8f;
+  font-size: 0.8rem;
+  text-align: center;
+  text-shadow: none;
+}
+
+.attachment-file-name {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 480px) {
+  .vcard-panel-grid {
+    grid-template-columns: 1fr;
+  }
 }
 </style>

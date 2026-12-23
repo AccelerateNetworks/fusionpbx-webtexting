@@ -1234,3 +1234,308 @@ describe('#38 Handle SMS/MMS reactions', () => {
         expect(convoVueSrc).toContain('collapsedTargetById');
     });
 });
+
+describe('#61 Send Contact Card (vCard 3.0)', () => {
+    test('builds RFC 2426 vCard 3.0 with +E.164 phone, 3-word name split, escaping, raw URL, and CRLF-only lines', async () => {
+        const { buildVCard30, escapeVCardValue, normalizeVCardWebsite } = await import('./lib/vcard');
+
+        expect(escapeVCardValue('Acme, Inc.; Suite 2\\B\nFloor 3\0')).toBe('Acme\\, Inc.\\; Suite 2\\\\B\\nFloor 3');
+        expect(normalizeVCardWebsite('acceleratenetworks.com')).toBe('https://acceleratenetworks.com/');
+        expect(normalizeVCardWebsite('example.com:8080/card')).toBe('https://example.com:8080/card');
+        expect(normalizeVCardWebsite('javascript:alert(1)')).toBeNull();
+        expect(normalizeVCardWebsite('data:text/html,hi')).toBeNull();
+        expect(normalizeVCardWebsite('ftp://files.example.com')).toBeNull();
+
+        const built = buildVCard30({
+            fullName: 'Mary Ann Smith',
+            organization: 'Acme, Inc.; West\\Division',
+            title: 'VP, Ops; Lead\\1',
+            phone: '(206) 555-0100',
+            email: 'mary@acceleratenetworks.com',
+            website: 'https://example.com/path,with,commas;semi',
+            address: '123 Main St, Suite 2; Floor\\3',
+            note: 'Call, text; or email\\24x7\nAnytime',
+        });
+        expect(built.ok).toBe(true);
+        if (built.ok) {
+            expect(built.filename).toBe('mary-ann-smith.vcf');
+            expect(built.vcard).toContain('BEGIN:VCARD\r\nVERSION:3.0\r\n');
+            expect(built.vcard).toContain('N:Smith;Mary Ann;;;\r\n');
+            expect(built.vcard).toContain('FN:Mary Ann Smith\r\n');
+            expect(built.vcard).toContain('ORG:Acme\\, Inc.\\; West\\\\Division\r\n');
+            expect(built.vcard).toContain('TITLE:VP\\, Ops\\; Lead\\\\1\r\n');
+            expect(built.vcard).toContain('TEL;TYPE=WORK,VOICE:+12065550100\r\n');
+            expect(built.vcard).toContain('EMAIL;TYPE=INTERNET:mary@acceleratenetworks.com\r\n');
+            // URL is emitted raw (commas/semicolons not escaped)
+            expect(built.vcard).toContain('URL:https://example.com/path,with,commas;semi\r\n');
+            expect(built.vcard).toContain('ADR;TYPE=WORK:;;123 Main St\\, Suite 2\\; Floor\\\\3;;;;\r\n');
+            expect(built.vcard).toContain('NOTE:Call\\, text\\; or email\\\\24x7\\nAnytime\r\n');
+            expect(built.vcard).toContain('END:VCARD\r\n');
+            // No bare LF anywhere in output
+            expect(built.vcard.replace(/\r\n/g, '')).not.toContain('\n');
+        }
+    });
+
+    test('handles UTF-8 names, non-Latin filename fallback, company-only X-ABShowAs, and validation errors', async () => {
+        const { buildVCard30, emptyContactCard } = await import('./lib/vcard');
+
+        expect(buildVCard30(emptyContactCard('12065550100')).ok).toBe(false);
+        expect(buildVCard30({
+            ...emptyContactCard('12065550100'),
+            fullName: 'Jane Doe',
+            website: 'javascript:alert(1)',
+        }).ok).toBe(false);
+
+        const accented = buildVCard30({
+            ...emptyContactCard('12065550100'),
+            fullName: 'José Núñez',
+        });
+        expect(accented.ok).toBe(true);
+        if (accented.ok) {
+            expect(accented.vcard).toContain('FN:José Núñez\r\n');
+            expect(accented.vcard).toContain('N:Núñez;José;;;\r\n');
+        }
+
+        const nonLatin = buildVCard30({
+            ...emptyContactCard('12065550100'),
+            fullName: '山田 太郎',
+        });
+        expect(nonLatin.ok).toBe(true);
+        if (nonLatin.ok) {
+            expect(nonLatin.filename).toBe('contact.vcf');
+            expect(nonLatin.vcard).toContain('FN:山田 太郎\r\n');
+        }
+
+        const companyOnly = buildVCard30({
+            ...emptyContactCard('12065550100'),
+            organization: 'Accelerate Networks',
+        });
+        expect(companyOnly.ok).toBe(true);
+        if (companyOnly.ok) {
+            expect(companyOnly.filename).toBe('accelerate-networks.vcf');
+            expect(companyOnly.vcard).toContain('FN:Accelerate Networks\r\n');
+            expect(companyOnly.vcard).toContain('ORG:Accelerate Networks\r\n');
+            expect(companyOnly.vcard).toContain('X-ABShowAs:COMPANY\r\n');
+        }
+    });
+
+    test('persists contact card safely across corrupt JSON, non-object JSON, quota errors, empty ext, and blank phone', async () => {
+        const { loadContactCard, saveContactCard, emptyContactCard } = await import('./lib/vcard');
+
+        const store = new Map<string, string>();
+        let throwOnSet = false;
+        vi.stubGlobal('localStorage', {
+            getItem: (k: string) => store.get(k) ?? null,
+            setItem: (k: string, v: string) => {
+                if (throwOnSet) {
+                    throw new Error('QuotaExceededError');
+                }
+                store.set(k, v);
+            },
+            removeItem: (k: string) => { store.delete(k); },
+        });
+        try {
+            // Normal save & extension isolation
+            saveContactCard('ext-1', { ...emptyContactCard('12065550100'), fullName: 'Jane Doe', organization: 'AN', phone: '   ' });
+            const loaded = loadContactCard('ext-1', '12065550100');
+            expect(loaded.fullName).toBe('Jane Doe');
+            // Stored blank phone falls back to defaultPhone
+            expect(loaded.phone).toBe('12065550100');
+            expect(loadContactCard('ext-2', '14255550199').fullName).toBe('');
+
+            // Empty extension UUID
+            expect(loadContactCard('', '12065550100').phone).toBe('12065550100');
+            saveContactCard('', { ...emptyContactCard('12065550100'), fullName: 'Ignored' });
+            expect(store.has('webtexting:vcard:')).toBe(false);
+
+            // Corrupt JSON & non-object JSON values
+            store.set('webtexting:vcard:corrupt', '{not-json');
+            expect(loadContactCard('corrupt', '12065550100')).toEqual(emptyContactCard('12065550100'));
+            store.set('webtexting:vcard:array', '["a","b"]');
+            expect(loadContactCard('array', '12065550100')).toEqual(emptyContactCard('12065550100'));
+            store.set('webtexting:vcard:primitive', '"hello"');
+            expect(loadContactCard('primitive', '12065550100')).toEqual(emptyContactCard('12065550100'));
+
+            // QuotaExceededError swallowed cleanly
+            throwOnSet = true;
+            expect(() => saveContactCard('ext-1', { ...emptyContactCard('12065550100'), fullName: 'Boom' })).not.toThrow();
+        } finally {
+            vi.unstubAllGlobals();
+        }
+    });
+
+    test('detects vCard attachments, validates attachment URL schemes, and extracts filenames', async () => {
+        const { isVCardAttachment, sanitizeAttachmentUrl, extractAttachmentFilename } = await import('./lib/vcard');
+
+        expect(isVCardAttachment('TEXT/VCARD', null)).toBe(true);
+        expect(isVCardAttachment('text/x-vcard; charset=utf-8', null)).toBe(true);
+        expect(isVCardAttachment('text/directory; profile=vCard', null)).toBe(true);
+        expect(isVCardAttachment('application/vcard', null)).toBe(true);
+        expect(isVCardAttachment('application/octet-stream', 'https://s3.example.com/outbound/id/jane-doe.vcf?X-Amz-Signature=abc')).toBe(true);
+        expect(isVCardAttachment('image/png', 'https://s3.example.com/outbound/id/card.vcf.png')).toBe(false);
+
+        expect(sanitizeAttachmentUrl('https://s3.example.com/a.vcf')).toBe('https://s3.example.com/a.vcf');
+        expect(sanitizeAttachmentUrl('http://s3.example.com/a.vcf')).toBe('http://s3.example.com/a.vcf');
+        expect(sanitizeAttachmentUrl('javascript:alert(1)')).toBeNull();
+        expect(sanitizeAttachmentUrl('data:text/html,<script>alert(1)</script>')).toBeNull();
+        expect(sanitizeAttachmentUrl('blob:https://example.com/123', false)).toBeNull();
+        expect(sanitizeAttachmentUrl('blob:https://example.com/123', true)).toBe('blob:https://example.com/123');
+
+        expect(extractAttachmentFilename('https://s3.example.com/outbound/uuid/jane-doe.vcf?sig=1')).toBe('jane-doe.vcf');
+    });
+
+    test('SendBox attaches vCard with Content-Type, deduplicates vCards, revokes image blobs, and clears on switch/unmount', async () => {
+        const SendBox = (await import('./components/SendBox/SendBox.vue')).default as any;
+
+        const fetchCalls: Array<{ url: string; init: RequestInit | undefined }> = [];
+        const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: any, init?: RequestInit) => {
+            const url = String(input);
+            fetchCalls.push({ url, init });
+            if (url === 'upload.php') {
+                return {
+                    ok: true,
+                    status: 200,
+                    json: async () => ({
+                        upload_url: 'https://s3.example.com/presigned-put',
+                        download_url: 'https://s3.example.com/bucket/outbound/u1/jane-doe.vcf',
+                        signed_download_url: 'https://s3.example.com/bucket/outbound/u1/jane-doe.vcf?X-Amz-Signature=sig',
+                        content_type: 'text/vcard; charset=utf-8',
+                    }),
+                } as unknown as Response;
+            }
+            return { ok: true, status: 200 } as unknown as Response;
+        });
+
+        let blobSeq = 0;
+        const createUrlSpy = vi.spyOn(URL, 'createObjectURL').mockImplementation(() => `blob:mock-${++blobSeq}`);
+        const revokeUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+
+        try {
+            const ctx: any = {
+                ...SendBox.data(),
+                location: 'Conversation',
+                ownNumber: '12065550100',
+                remoteNumber: '14255550199',
+                extensionUUID: 'ext-1',
+                effectiveExtensionUUID: 'ext-1',
+                draftConversationKey: '14255550199',
+                $refs: {},
+                $nextTick: (cb: () => void) => cb(),
+            };
+            for (const [k, fn] of Object.entries(SendBox.methods)) {
+                ctx[k] = (fn as Function).bind(ctx);
+            }
+
+            // 1. Attach vCard: creates text/vcard File, does NOT allocate blob URL, sends Content-Type on POST & PUT
+            ctx.vcardForm = {
+                fullName: 'Jane Doe',
+                organization: 'Accelerate Networks',
+                title: '',
+                phone: '12065550100',
+                email: '',
+                website: '',
+                address: '',
+                note: '',
+            };
+            ctx.vcardPanelOpen = true;
+            ctx.attachContactCard();
+            expect(ctx.pendingAttachments).toHaveLength(1);
+            expect(ctx.pendingAttachments[0].file.type).toBe('text/vcard');
+            expect(ctx.pendingAttachments[0].previewURL).toBe('');
+            expect(createUrlSpy).not.toHaveBeenCalled();
+
+            await ctx.pendingAttachments[0].upload;
+            expect(ctx.pendingAttachments[0].signedDownloadURL).toContain('X-Amz-Signature=sig');
+            expect(fetchCalls[0].url).toBe('upload.php');
+            expect(JSON.parse(String(fetchCalls[0].init?.body))).toEqual({
+                filename: 'jane-doe.vcf',
+                content_type: 'text/vcard; charset=utf-8',
+            });
+            expect(fetchCalls[1].url).toBe('https://s3.example.com/presigned-put');
+            expect((fetchCalls[1].init?.headers as Record<string, string>)?.['Content-Type']).toBe('text/vcard; charset=utf-8');
+
+            // 2. Second attach replaces first pending vCard instead of duplicating
+            ctx.vcardForm.fullName = 'Jane Updated';
+            ctx.attachContactCard();
+            expect(ctx.pendingAttachments).toHaveLength(1);
+            expect(ctx.pendingAttachments[0].file.name).toBe('jane-updated.vcf');
+
+            // 3. Image attachment creates blob URL and removeAttachment revokes it
+            const imgFile = new File([new Uint8Array([1, 2, 3])], 'photo.png', { type: 'image/png' });
+            ctx.attachPendingAttachment(imgFile);
+            expect(createUrlSpy).toHaveBeenCalledTimes(1);
+            const imgPending = ctx.pendingAttachments[ctx.pendingAttachments.length - 1];
+            expect(imgPending.previewURL).toBe('blob:mock-1');
+            ctx.removeAttachment(imgPending);
+            expect(revokeUrlSpy).toHaveBeenCalledWith('blob:mock-1');
+
+            // 4. Switching conversations clears pending attachments, revokes image blobs, and closes vCard panel
+            ctx.attachPendingAttachment(new File([new Uint8Array([4, 5])], 'photo2.png', { type: 'image/png' }));
+            ctx.vcardPanelOpen = true;
+            SendBox.watch.draftConversationKey.call(ctx, '14255550200', '14255550199');
+            expect(ctx.pendingAttachments).toHaveLength(0);
+            expect(ctx.vcardPanelOpen).toBe(false);
+            expect(revokeUrlSpy).toHaveBeenCalledWith('blob:mock-2');
+
+            // 5. beforeUnmount revokes any remaining pending attachment object URLs
+            ctx.attachPendingAttachment(new File([new Uint8Array([6, 7])], 'photo3.png', { type: 'image/png' }));
+            SendBox.beforeUnmount.call(ctx);
+            expect(ctx.pendingAttachments).toHaveLength(0);
+            expect(revokeUrlSpy).toHaveBeenCalledWith('blob:mock-3');
+        } finally {
+            fetchSpy.mockRestore();
+            createUrlSpy.mockRestore();
+            revokeUrlSpy.mockRestore();
+        }
+    });
+
+    test('Message mounted() handles vCard params, uppercase IMAGE/JPEG, signed previewURL, and blocks javascript: URLs', async () => {
+        const MessageComp = (await import('./components/message/Message.vue')).default as any;
+
+        const runMounted = async (cpim: Record<string, any>) => {
+            const ctx: any = {
+                ...MessageComp.data(),
+                message: {
+                    id: 'm1',
+                    direction: 'outgoing',
+                    timestamp: moment.utc('2026-12-23T00:00:00Z'),
+                    cpim,
+                },
+            };
+            await MessageComp.mounted.call(ctx);
+            return ctx;
+        };
+
+        // 1. text/x-vcard; charset=utf-8 renders card link using signed previewURL and filename
+        const vcardCtx = await runMounted({
+            fileContentType: 'text/x-vcard; charset=utf-8',
+            fileURL: 'https://s3.example.com/bucket/outbound/u1/jane-doe.vcf',
+            previewURL: 'https://s3.example.com/bucket/outbound/u1/jane-doe.vcf?X-Amz-Signature=sig',
+        });
+        expect(vcardCtx.download).toBe('https://s3.example.com/bucket/outbound/u1/jane-doe.vcf?X-Amz-Signature=sig');
+        expect(vcardCtx.downloadIsVCard).toBe(true);
+        expect(vcardCtx.downloadFilename).toBe('jane-doe.vcf');
+
+        // 2. Uppercase IMAGE/JPEG embeds image
+        const imgCtx = await runMounted({
+            fileContentType: 'IMAGE/JPEG',
+            fileURL: 'https://s3.example.com/bucket/photo.jpg',
+        });
+        expect(imgCtx.embedImage).toBe('https://s3.example.com/bucket/photo.jpg');
+        expect(imgCtx.download).toBeNull();
+
+        // 3. javascript: URL renders neither download nor embedImage
+        const xssDownloadCtx = await runMounted({
+            fileContentType: 'text/vcard',
+            fileURL: 'javascript:alert(1)',
+        });
+        expect(xssDownloadCtx.download).toBeNull();
+        expect(xssDownloadCtx.embedImage).toBeNull();
+
+        const xssImgCtx = await runMounted({
+            fileContentType: 'image/png',
+            fileURL: 'javascript:alert(1)',
+        });
+        expect(xssImgCtx.embedImage).toBeNull();
+    });
+});

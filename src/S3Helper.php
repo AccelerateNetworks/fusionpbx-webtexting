@@ -72,18 +72,20 @@ class S3Helper
         return (string)$result['Body'];
     }
 
-    public static function GetUploadURL(string $uploadPath): string
+    public static function GetUploadURL(string $uploadPath, ?string $contentType = null): string
     {
         $s3 = S3Helper::_getS3Client();
-        $cmd = $s3->getCommand('PutObject', [
+        $params = [
             'Bucket' => WebtextingSecrets::get('mms_bucket'),
             'Key' => $uploadPath,
-        ]);
-        $testbucketeer = WebtextingSecrets::get('mms_bucket');
-        $testKEY = $uploadPath;
+        ];
+        if ($contentType !== null && $contentType !== '') {
+            $params['ContentType'] = $contentType;
+        }
+        $cmd = $s3->getCommand('PutObject', $params);
         $request = $s3->createPresignedRequest($cmd, '+1 hour');
 
-        return $request->getUri();
+        return (string)$request->getUri();
     }
 
     public static function UploadFile(string $key, string $filePath, string $contentType): string

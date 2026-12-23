@@ -4,6 +4,12 @@ import type { PropType } from 'vue';
 import Moment from 'moment';
 import { parseUtcTimestamp } from '../../lib/timestamps';
 import type { ReactionSummary } from '../../lib/reactions';
+import {
+    extractAttachmentFilename,
+    isVCardAttachment,
+    normalizeMediaType,
+    sanitizeAttachmentUrl,
+} from '../../lib/vcard';
 export default {
     data() {
         return {
@@ -11,6 +17,8 @@ export default {
             embedImage: null,
             embedVideo: null,
             download: null,
+            downloadIsVCard: false,
+            downloadFilename: null as string | null,
             timestampText: "-",
             interval: null,
             loaded: false,
@@ -65,26 +73,41 @@ export default {
                 this.text = this.message.cpim.bodyText;
                 return;
             }
-            //console.log(this.message.cpim.fileContentType);
-            switch (this.message.cpim.fileContentType) {
+            const mediaType = normalizeMediaType(this.message.cpim.fileContentType);
+            switch (mediaType) {
                 case "text/plain":
                     this.text = await this.message.cpim.getTextBody()
                     this.message.cpim.bodyText = this.text;
                     break
                 case "image/png":
-                this.embedImage = this.message.cpim.previewURL || this.message.cpim.fileURL;
+                case "image/jpg":
                 case "image/jpeg":
-                    this.embedImage = this.message.cpim.previewURL || this.message.cpim.fileURL;
-                    break;
                 case "image/gif":
-                    this.embedImage = this.message.cpim.previewURL || this.message.cpim.fileURL;
-                default:
-                    if (this.message.cpim.fileURL) {
-                        this.download = this.message.cpim.fileURL;
-                        const u = new URL(this.message.cpim.fileURL);
-                        const pathParts = u.pathname.split('/');
+                case "image/webp": {
+                    const safeImageUrl =
+                        sanitizeAttachmentUrl(this.message.cpim.previewURL, true) ||
+                        sanitizeAttachmentUrl(this.message.cpim.fileURL, false);
+                    if (safeImageUrl) {
+                        this.embedImage = safeImageUrl;
                     }
                     break;
+                }
+                default: {
+                    const safeDownloadUrl =
+                        sanitizeAttachmentUrl(this.message.cpim.previewURL, false) ||
+                        sanitizeAttachmentUrl(this.message.cpim.fileURL, false);
+                    if (safeDownloadUrl) {
+                        this.download = safeDownloadUrl;
+                        this.downloadIsVCard = isVCardAttachment(
+                            this.message.cpim.fileContentType,
+                            this.message.cpim.fileURL || safeDownloadUrl,
+                        );
+                        this.downloadFilename = extractAttachmentFilename(
+                            this.message.cpim.fileURL || safeDownloadUrl,
+                        );
+                    }
+                    break;
+                }
             }
         } else if (this.message.body) {
             this.text = this.message.body;
@@ -108,12 +131,24 @@ export default {
         <div class="message" :class="this.message.direction">
             <p class="message-body text-break" v-if="this.text">{{ this.text }}</p>
             <p class="message-body" v-if="this.embedImage" ref="embed">
-                <a :href="embedImage" target="_blank">
+                <a :href="embedImage" target="_blank" rel="noopener noreferrer">
                     <img class="message-body-inline-media" :src="embedImage" v-on:load="emitLoaded" />
                 </a>
             </p>
             <p class="message-body" v-if="this.download">
-                <a :href="download" target="_blank">click to download</a>
+                <a
+                    :href="download"
+                    :download="downloadFilename || undefined"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="message-attachment-link"
+                >
+                    <span v-if="downloadIsVCard">
+                        <i class="fas fa-address-card fa-fw" aria-hidden="true"></i>
+                        {{ downloadFilename || 'Contact card (.vcf)' }}
+                    </span>
+                    <span v-else>{{ downloadFilename || 'click to download' }}</span>
+                </a>
             </p>
             <div class="d-flex flex-row-reverse text-end" v-if="this.message.direction=='outgoing'">
                 <div class="" >
@@ -244,6 +279,11 @@ export default {
 .message-reaction-count {
     font-size: 0.75rem;
     font-weight: 600;
+}
+
+.message-attachment-link {
+    color: inherit;
+    text-decoration: underline;
 }
 
 /* MESSAGE STYLES */
