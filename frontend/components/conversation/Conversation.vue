@@ -15,6 +15,7 @@ import { BackfillMessages } from "../../lib/backfill";
 import { parseUtcTimestamp } from "../../lib/timestamps";
 import { performThreadAction, ThreadActionType } from "../../lib/threadActions";
 import { clearDraft } from "../../lib/drafts";
+import { resolveReactionsForMessages, DecoratedMessage, ReactionResolution } from "../../lib/reactions";
 let fetchingActive = false;
 interface TestURLParams {
   extension_uuid: String;
@@ -224,6 +225,15 @@ export default {
         return preview.archived;
       }
       return this.state.activeView === "archived";
+    },
+    reactionResolution(): ReactionResolution {
+      return resolveReactionsForMessages(
+        this.state.conversations[this.conversationKey],
+        this.ownNumber
+      );
+    },
+    displayedMessages(): DecoratedMessage[] {
+      return this.reactionResolution.items;
     },
   },
 
@@ -594,9 +604,22 @@ export default {
       if (!hit.message_uuid) {
         return;
       }
-      const existingEl = this.findMessageWrapper(hit.message_uuid);
+      // Fable MF1: If the matched row was collapsed into a reaction pill on its target bubble,
+      // jump directly to the target bubble instead of triggering a 20-page backfill miss.
+      const resolveDisplayId = (id: string): string =>
+        this.reactionResolution.collapsedTargetById.get(id) || id;
+
+      const existingEl = this.findMessageWrapper(resolveDisplayId(hit.message_uuid));
       if (existingEl) {
         this.scrollAndFlashMessage(existingEl);
+        return;
+      }
+
+      // Skip backfill if the message is already loaded in memory
+      const startKey = this.conversationKey;
+      const loadedMessages = this.state.conversations[startKey] || [];
+      if (loadedMessages.some((m) => m && m.id === hit.message_uuid)) {
+        this.searchStatusNote = "Message is already loaded in this conversation.";
         return;
       }
 
@@ -610,7 +633,6 @@ export default {
       const activeNumber = activeGroup
         ? ""
         : ((this.$route?.query?.number as string) || this.remoteNumber || "");
-      const startKey = this.conversationKey;
       if (!extUUID || (!activeGroup && !activeNumber)) {
         this.searchStatusNote = "Scroll up to load older messages in this conversation.";
         return;
@@ -636,7 +658,7 @@ export default {
           continue;
         }
         await this.$nextTick();
-        const loadedEl = this.findMessageWrapper(hit.message_uuid);
+        const loadedEl = this.findMessageWrapper(resolveDisplayId(hit.message_uuid));
         if (loadedEl) {
           this.searchStatusNote = "";
           this.scrollAndFlashMessage(loadedEl);
@@ -958,15 +980,16 @@ export default {
           </div>
         </div>
         <Message
-          :message="message"
-          :key="message.id"
+          v-for="(item, index) in displayedMessages"
+          :key="item.message.id || index"
+          :message="item.message"
+          :reactions="item.reactions"
           :displayName="displayName ? displayName : null"
           :lastSender="
             index - 1 >= 0
-              ? state.conversations[conversationKey][index - 1].from
+              ? displayedMessages[index - 1].message.from
               : '-1'
           "
-          v-for="(message, index) in state.conversations[conversationKey]"
           :mode="groupUUID ? 'group' : 'solo'"
         />
         <div class="message-wrapper" ref="bottom">&nbsp;</div>

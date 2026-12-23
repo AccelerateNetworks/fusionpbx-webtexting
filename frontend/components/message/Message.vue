@@ -1,8 +1,9 @@
 <script lang="ts">
-import {  MessageData,emitter } from '../../lib/global';
-import type { PropType } from 'vue'
+import { MessageData, emitter } from '../../lib/global';
+import type { PropType } from 'vue';
 import Moment from 'moment';
 import { parseUtcTimestamp } from '../../lib/timestamps';
+import type { ReactionSummary } from '../../lib/reactions';
 export default {
     data() {
         return {
@@ -31,6 +32,10 @@ export default {
         mode:{
             type: String,
             required: true
+        },
+        reactions: {
+            type: Array as PropType<ReactionSummary[]>,
+            default: () => [],
         },
     },
     methods: {
@@ -123,6 +128,25 @@ export default {
             </div>
             
         </div>
+        <div
+            v-if="reactions && reactions.length > 0"
+            class="message-reactions"
+            :class="this.message.direction"
+            role="group"
+            aria-label="Message reactions"
+        >
+            <span
+                v-for="r in reactions"
+                :key="r.emoji"
+                class="message-reaction-pill"
+                role="img"
+                :title="r.tooltip"
+                :aria-label="r.tooltip"
+            >
+                <span class="message-reaction-emoji">{{ r.emoji }}</span>
+                <span v-if="r.count > 1" class="message-reaction-count">{{ r.count }}</span>
+            </span>
+        </div>
     </div>
 </template>
 <style>
@@ -183,6 +207,43 @@ export default {
     border-radius: 0.5em;
     max-height: 300px;
     background-color:white; /* This is for png transparency so the blue / orange message bubble doesn't ruin anything*/
+}
+
+.message-reactions {
+    clear: both;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem;
+    padding-top: 0.2rem;
+}
+
+.message-reactions.incoming {
+    justify-content: flex-start;
+    margin-left: 0.5rem;
+}
+
+.message-reactions.outgoing {
+    justify-content: flex-end;
+    margin-right: 0.75rem;
+}
+
+.message-reaction-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.2rem;
+    padding: 0.1rem 0.45rem;
+    border-radius: 999px;
+    background-color: #ffffff;
+    border: 1px solid #d7e3ee;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+    font-size: 0.85rem;
+    line-height: 1.2;
+    color: #2c3e50;
+}
+
+.message-reaction-count {
+    font-size: 0.75rem;
+    font-weight: 600;
 }
 
 /* MESSAGE STYLES */

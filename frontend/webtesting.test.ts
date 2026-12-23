@@ -1073,3 +1073,164 @@ describe('#80, #71, #85 Template & asset regression guards', () => {
         }
     });
 });
+
+describe('#38 Handle SMS/MMS reactions', () => {
+    const repoRoot = resolve(__dirname, '..');
+
+    test('parses iOS Tapbacks, iOS 18 emoji, Android padded reactions, flags, and removals', async () => {
+        const { parseSmsReaction } = await import('./lib/reactions');
+
+        // iOS Tapbacks (curly and straight quotes)
+        expect(parseSmsReaction('Liked “See you at 3pm”')).toMatchObject({
+            action: 'add',
+            emoji: '👍',
+            targetKind: 'text',
+            targetText: 'See you at 3pm',
+            isTruncated: false,
+        });
+        expect(parseSmsReaction('Loved "Thanks so much!"')).toMatchObject({
+            action: 'add',
+            emoji: '❤️',
+            targetKind: 'text',
+            targetText: 'Thanks so much!',
+        });
+        expect(parseSmsReaction('Laughed at “Haha”')).toMatchObject({ action: 'add', emoji: '😂' });
+        expect(parseSmsReaction('Emphasized “Urgent”')).toMatchObject({ action: 'add', emoji: '‼️' });
+        expect(parseSmsReaction('Questioned “Really?”')).toMatchObject({ action: 'add', emoji: '❓' });
+        expect(parseSmsReaction('Disliked “Rain again”')).toMatchObject({ action: 'add', emoji: '👎' });
+
+        // Fable MF2: iOS emphasis removal ("Removed an exclamation from" AND "Removed an emphasis from")
+        expect(parseSmsReaction('Removed an exclamation from “Urgent”')).toMatchObject({
+            action: 'remove',
+            emoji: '‼️',
+            targetText: 'Urgent',
+        });
+        expect(parseSmsReaction('Removed an emphasis from “Urgent”')).toMatchObject({
+            action: 'remove',
+            emoji: '‼️',
+            targetText: 'Urgent',
+        });
+
+        // iOS 18 custom emoji tapback, flag pair, and removal
+        expect(parseSmsReaction('Reacted 🔥 to “Ship it!”')).toMatchObject({
+            action: 'add',
+            emoji: '🔥',
+            targetKind: 'text',
+            targetText: 'Ship it!',
+        });
+        expect(parseSmsReaction('Reacted 🇺🇸 to “Happy July 4th”')).toMatchObject({
+            action: 'add',
+            emoji: '🇺🇸',
+            targetText: 'Happy July 4th',
+        });
+        expect(parseSmsReaction('Removed 🔥 from “Ship it!”')).toMatchObject({
+            action: 'remove',
+            emoji: '🔥',
+            targetText: 'Ship it!',
+        });
+        expect(parseSmsReaction('Removed ❤ from “Thanks so much!”')).toMatchObject({
+            action: 'remove',
+            emoji: '❤',
+            targetText: 'Thanks so much!',
+        });
+
+        // Fable MF3: Android Google Messages SMS fallback with U+200B / U+200E zero-width padding
+        expect(parseSmsReaction('\u200B👍\u200B to “\u200BSee you at 3pm\u200B”')).toMatchObject({
+            action: 'add',
+            emoji: '👍',
+            targetKind: 'text',
+            targetText: 'See you at 3pm',
+        });
+        expect(parseSmsReaction('\u200E❤️\u200E to “\u200Ehi\u200E”')).toMatchObject({
+            action: 'add',
+            emoji: '❤️',
+            targetText: 'hi',
+        });
+
+        // Truncated quotes and media targets
+        expect(parseSmsReaction('Liked “This is a very long message that gets…”')).toMatchObject({
+            action: 'add',
+            emoji: '👍',
+            targetText: 'This is a very long message that gets',
+            isTruncated: true,
+        });
+        expect(parseSmsReaction('Loved an image')).toMatchObject({
+            action: 'add',
+            emoji: '❤️',
+            targetKind: 'media',
+        });
+
+        // Prose and non-emoji false-positive resistance
+        expect(parseSmsReaction('I really liked that restaurant')).toBeNull();
+        expect(parseSmsReaction('Loved it!')).toBeNull();
+        expect(parseSmsReaction('Questioned a message')).toBeNull();
+        expect(parseSmsReaction('© to "something"')).toBeNull();
+    });
+
+    test('attaches reactions, normalizes FE0F, maps collapsed IDs for search jump, and keeps unmatched bubbles visible', async () => {
+        const { resolveReactionsForMessages } = await import('./lib/reactions');
+
+        const mkMsg = (id: string, direction: 'incoming' | 'outgoing', from: string, body: string, cpim?: any) => ({
+            id,
+            direction,
+            contentType: cpim ? 'message/cpim' : 'text/plain',
+            timestamp: moment.utc('2026-12-23T00:00:00Z'),
+            from,
+            to: direction === 'incoming' ? '12065550100' : '12065550199',
+            body,
+            cpim,
+        });
+
+        const res = resolveReactionsForMessages(
+            [
+                mkMsg('m1', 'outgoing', '12065550100', 'See you at 3pm'),
+                mkMsg('m2', 'incoming', '12065550199', 'Liked “See you at 3pm”'),
+                mkMsg('m3', 'incoming', '12065550188', '\u200B👍\u200B to “\u200BSee you at 3pm\u200B”'),
+                // Sender 12065550199 changes from Liked to Loved
+                mkMsg('m4', 'incoming', '12065550199', 'Loved “See you at 3pm”'),
+                // Bare heart (without U+FE0F) removes Loved (❤️) cleanly
+                mkMsg('m4b', 'incoming', '12065550199', 'Removed ❤ from “See you at 3pm”'),
+                // Re-emphasize and remove with "Removed an exclamation from" (Fable MF2)
+                mkMsg('m5a', 'incoming', '12065550199', 'Emphasized “See you at 3pm”'),
+                mkMsg('m5b', 'incoming', '12065550199', 'Removed an exclamation from “See you at 3pm”'),
+                // Long message matched by truncated quote
+                mkMsg('m6', 'incoming', '12065550199', 'This is a very long message that gets truncated by iOS tapbacks'),
+                mkMsg('m7', 'outgoing', '12065550100', 'Reacted 🔥 to “This is a very long message that gets…”'),
+                // Legacy text/plain CPIM fileURL is text, NOT media
+                mkMsg('m7t', 'incoming', '12065550199', '', { fileURL: 'https://s3.example.com/msg.txt', fileContentType: 'text/plain', bodyText: 'Plain CPIM text' }),
+                // Actual media attachment reaction
+                mkMsg('m8', 'incoming', '12065550199', '', { fileURL: 'https://s3.example.com/pic.jpg', fileContentType: 'image/jpeg' }),
+                mkMsg('m9', 'outgoing', '12065550100', 'Loved an image'),
+                // Unmatched reaction (target older than loaded page) MUST stay visible!
+                mkMsg('m10', 'incoming', '12065550199', 'Liked “Message from last week”'),
+            ],
+            '12065550100',
+        );
+
+        expect(res.items.map((d) => d.message.id)).toEqual(['m1', 'm6', 'm7t', 'm8', 'm10']);
+        expect(res.items[0].reactions).toEqual([
+            { emoji: '👍', count: 1, senders: ['12065550188'], tooltip: '👍 12065550188' },
+        ]);
+        expect(res.items[1].reactions).toEqual([
+            { emoji: '🔥', count: 1, senders: ['You'], tooltip: '🔥 You' },
+        ]);
+        expect(res.items[2].reactions).toEqual([]);
+        expect(res.items[3].reactions).toEqual([
+            { emoji: '❤️', count: 1, senders: ['You'], tooltip: '❤️ You' },
+        ]);
+        expect(res.items[4].reactions).toEqual([]);
+
+        // Fable MF1: Collapsed reaction IDs map cleanly back to their visible target bubble ID
+        expect(res.collapsedTargetById.get('m2')).toBe('m1');
+        expect(res.collapsedTargetById.get('m3')).toBe('m1');
+        expect(res.collapsedTargetById.get('m7')).toBe('m6');
+        expect(res.collapsedTargetById.get('m9')).toBe('m8');
+        expect(res.collapsedTargetById.has('m10')).toBe(false);
+
+        const msgVueSrc = readFileSync(resolve(repoRoot, 'frontend/components/message/Message.vue'), 'utf8');
+        const convoVueSrc = readFileSync(resolve(repoRoot, 'frontend/components/conversation/Conversation.vue'), 'utf8');
+        expect(msgVueSrc).toContain('role="group"');
+        expect(msgVueSrc).toContain('role="img"');
+        expect(convoVueSrc).toContain('collapsedTargetById');
+    });
+});
