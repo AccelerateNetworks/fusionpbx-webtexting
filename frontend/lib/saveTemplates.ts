@@ -1,42 +1,55 @@
 import { emitter } from './global';
+import { isSessionExpiredResponse, SESSION_EXPIRED_MESSAGE } from './loadTemplates';
 
 export type saveTemplateQuery = {
-    template_uuid?: string,
-    extension_uuid: string,
-    body: string,
-    category?: string,
-    subcategory?: string,
-    language?: string,
-    subject?: string,
-    templateType?: string,
-    enabled?: string,
-    description?: string
+    template_uuid?: string | null;
+    extension_uuid: string;
+    templateName: string;
+    body: string;
+    category?: string;
+    subcategory?: string;
+    language?: string;
+    subject?: string;
+    templateType?: string;
+    enabled?: string | boolean;
+    description?: string;
+};
 
-}
-let temp;
-export async function saveTemplate(query: saveTemplateQuery) {
+export async function saveTemplate(query: saveTemplateQuery): Promise<boolean> {
     try {
-        //console.log("[saveTemplates] I'm trying", query)
-        const response = await fetch('/app/webtexting/message-templates.php?' + new URLSearchParams(query).toString()).then(r => r);
-        temp = response;
-        //console.log(response);
-        //await fetch 
-    }
-    catch (e) {
-        //console.log(e, '[saveTemplates] Failed to add template. Please contact Accelerate Networks Support.');
-        //alert("Failed to add template. Please contact Accelerate Networks Support.");
-        temp.message = "Failed to add template. Please contact Accelerate Networks Support.";
-        emitter.emit("template-save-failed", temp);
-    }
-    finally {
-        if (temp.status == 200) {
-            temp.action = 'Template Saved!'
-            emitter.emit("template-save-complete", temp)
-            //console.log("[saveTemplates] Finally done")
+        const resp = await fetch('/app/webtexting/message-templates.php', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(query),
+        });
+        if (isSessionExpiredResponse(resp)) {
+            emitter.emit('template-save-failed', { message: SESSION_EXPIRED_MESSAGE });
+            return false;
         }
-        else {
-            temp.message = "Failed to save template. Please contact Accelerate Networks support.";
-            emitter.emit("template-save-failed", temp);
+        let data: any = null;
+        try {
+            data = await resp.json();
+        } catch {
+            emitter.emit('template-save-failed', {
+                message: resp.ok ? SESSION_EXPIRED_MESSAGE : `Failed to save template (HTTP ${resp.status}).`,
+            });
+            return false;
         }
+        if (resp.ok && data && data.ok) {
+            emitter.emit('template-save-complete', {
+                action: data.action === 'updated' ? 'Template updated!' : 'Template saved!',
+                email_template_uuid: data.email_template_uuid,
+            });
+            return true;
+        }
+        emitter.emit('template-save-failed', {
+            message: data?.error || `Failed to save template (HTTP ${resp.status}).`,
+        });
+        return false;
+    } catch (e: any) {
+        emitter.emit('template-save-failed', {
+            message: e?.message || 'Failed to save template. Please try again.',
+        });
+        return false;
     }
 }

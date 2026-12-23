@@ -12,24 +12,11 @@ export default {
         }
     },
     mounted() {
-        emitter.on('delete-template-failed', (payload:AlertData)=>{
-            payload.type='Error';
-                        this.AddAlert(payload);
-        })
-        emitter.on('delete-template-success', (payload)=>{
-                        this.AddAlert(payload);
-        })
         emitter.on('group-rename-failed', (payload)=>{
                         this.AddAlert(payload);
         })
         emitter.on('group-rename-success', (payload)=>{
                         this.AddAlert(payload);
-        })
-        emitter.on('template-save-complete', (payload)=>{
-            this.AddAlert(payload);
-        })
-        emitter.on('template-save-failed', (payload)=>{
-            this.AddAlert(payload);
         })
         emitter.on('message-failed', (payload:AlertData)=>{
             this.AddAlert(payload);

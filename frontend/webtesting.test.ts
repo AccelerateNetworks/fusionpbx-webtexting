@@ -36,6 +36,9 @@ import {
     mergeConversationSearchResults,
     searchConversationMessages,
 } from './lib/messageSearch';
+import { isTemplateEnabled, loadTemplates } from './lib/loadTemplates';
+import { saveTemplate } from './lib/saveTemplates';
+import { deleteTemplate } from './lib/deleteTemplate';
 
 class MockStorage implements StorageLike {
     private data = new Map<string, string>();
@@ -783,5 +786,153 @@ describe('#80, #71, #85 Template & asset regression guards', () => {
         expect(anPhp).toContain('EvaluateInboundRoutingStatus');
         expect(anPhp).toContain('pending provisioning');
         expect(anPhp).toContain('acceleratenetworks_inbound_token) is not configured');
+    });
+
+    test('#36 Templates CRUD: load empty/non-empty, POST save, POST delete with real UUIDs & no false complete on failure', async () => {
+        expect(isTemplateEnabled({ template_enabled: 'true' })).toBe(true);
+        expect(isTemplateEnabled({ template_enabled: true })).toBe(true);
+        expect(isTemplateEnabled({ template_enabled: null })).toBe(true);
+        expect(isTemplateEnabled({ template_enabled: 'false' })).toBe(false);
+        expect(isTemplateEnabled({ template_enabled: '0' })).toBe(false);
+        expect(isTemplateEnabled({ template_enabled: false })).toBe(false);
+
+        const loadedSpy = vi.fn();
+        const emptySpy = vi.fn();
+        const saveOkSpy = vi.fn();
+        const saveFailSpy = vi.fn();
+        const delOkSpy = vi.fn();
+        const delFailSpy = vi.fn();
+
+        emitter.on('backfill-template-complete', loadedSpy);
+        emitter.on('no-templates-found', emptySpy);
+        emitter.on('template-save-complete', saveOkSpy);
+        emitter.on('template-save-failed', saveFailSpy);
+        emitter.on('delete-template-complete', delOkSpy);
+        emitter.on('delete-template-failed', delFailSpy);
+
+        const fetchSpy = vi.spyOn(globalThis, 'fetch');
+        try {
+            // Load empty list cleanly returns [] and does not throw
+            fetchSpy.mockResolvedValueOnce({
+                ok: true,
+                status: 200,
+                json: async () => [],
+            } as unknown as Response);
+            const emptyRes = await loadTemplates({ extension_uuid: 'ext-1' });
+            expect(emptyRes).toEqual([]);
+            expect(emptySpy).toHaveBeenCalledTimes(1);
+            expect(loadedSpy).toHaveBeenCalledWith([]);
+
+            // Save uses POST JSON and emits template-save-complete on ok
+            fetchSpy.mockResolvedValueOnce({
+                ok: true,
+                status: 200,
+                json: async () => ({ ok: true, action: 'created', email_template_uuid: 'tpl-1' }),
+            } as unknown as Response);
+            const saved = await saveTemplate({
+                extension_uuid: 'ext-1',
+                templateName: 'Appt Reminder',
+                body: 'Reminder: your appointment is tomorrow at [TIME].',
+                enabled: 'true',
+            });
+            expect(saved).toBe(true);
+            expect(saveOkSpy).toHaveBeenCalledTimes(1);
+            expect(fetchSpy).toHaveBeenLastCalledWith(
+                '/app/webtexting/message-templates.php',
+                expect.objectContaining({ method: 'POST' }),
+            );
+
+            // Save network failure emits template-save-failed without throwing TypeError
+            fetchSpy.mockRejectedValueOnce(new Error('network down'));
+            const failedSave = await saveTemplate({
+                extension_uuid: 'ext-1',
+                templateName: 'Appt Reminder',
+                body: 'Body',
+            });
+            expect(failedSave).toBe(false);
+            expect(saveFailSpy).toHaveBeenCalledTimes(1);
+
+            // Delete sends actual template_uuid and extension_uuid via POST JSON
+            fetchSpy.mockResolvedValueOnce({
+                ok: true,
+                status: 200,
+                json: async () => ({ ok: true, deleted: true, template_uuid: 'tpl-1' }),
+            } as unknown as Response);
+            const deleted = await deleteTemplate({ template_uuid: 'tpl-1', extension_uuid: 'ext-1' });
+            expect(deleted).toBe(true);
+            expect(delOkSpy).toHaveBeenCalledWith('tpl-1');
+            const deleteInit = fetchSpy.mock.calls[fetchSpy.mock.calls.length - 1][1] as RequestInit;
+            expect(deleteInit.method).toBe('POST');
+            expect(JSON.parse(String(deleteInit.body))).toEqual({
+                template_uuid: 'tpl-1',
+                extension_uuid: 'ext-1',
+            });
+
+            // Failed delete (500) must emit ONLY delete-template-failed (never delete-template-complete)
+            delOkSpy.mockClear();
+            fetchSpy.mockResolvedValueOnce({
+                ok: false,
+                status: 500,
+                headers: new Headers({ 'content-type': 'application/json' }),
+                json: async () => ({ error: 'Database error.' }),
+            } as unknown as Response);
+            const failedDel = await deleteTemplate({ template_uuid: 'tpl-err', extension_uuid: 'ext-1' });
+            expect(failedDel).toBe(false);
+            expect(delFailSpy).toHaveBeenCalledTimes(1);
+            expect(delOkSpy).not.toHaveBeenCalled();
+
+            // 404 on delete drops the already-deleted stale row cleanly
+            fetchSpy.mockResolvedValueOnce({
+                ok: false,
+                status: 404,
+                headers: new Headers({ 'content-type': 'application/json' }),
+                json: async () => ({ error: 'Template not found.' }),
+            } as unknown as Response);
+            const staleDel = await deleteTemplate({ template_uuid: 'tpl-stale', extension_uuid: 'ext-1' });
+            expect(staleDel).toBe(true);
+            expect(delOkSpy).toHaveBeenCalledWith('tpl-stale');
+
+            // Fable MF2: Session-expired redirected HTML response emits friendly message and does NOT emit empty backfill
+            loadedSpy.mockClear();
+            const loadFailSpy = vi.fn();
+            emitter.on('templates-load-failed', loadFailSpy);
+            try {
+                fetchSpy.mockResolvedValueOnce({
+                    ok: true,
+                    status: 200,
+                    redirected: true,
+                    headers: new Headers({ 'content-type': 'text/html' }),
+                    json: async () => { throw new SyntaxError('Unexpected token <'); },
+                } as unknown as Response);
+                const expiredLoad = await loadTemplates({ extension_uuid: 'ext-1' });
+                expect(expiredLoad).toBeNull();
+                expect(loadedSpy).not.toHaveBeenCalled();
+                expect(loadFailSpy).toHaveBeenCalledWith({ message: 'Your session expired. Please sign in again.' });
+            } finally {
+                emitter.off('templates-load-failed', loadFailSpy);
+            }
+        } finally {
+            fetchSpy.mockRestore();
+            emitter.off('backfill-template-complete', loadedSpy);
+            emitter.off('no-templates-found', emptySpy);
+            emitter.off('template-save-complete', saveOkSpy);
+            emitter.off('template-save-failed', saveFailSpy);
+            emitter.off('delete-template-complete', delOkSpy);
+            emitter.off('delete-template-failed', delFailSpy);
+        }
+
+        const menuSrc = readFileSync(resolve(repoRoot, 'frontend/components/TemplatesMenu/TemplatesMenu.vue'), 'utf8');
+        const dropupSrc = readFileSync(resolve(repoRoot, 'frontend/components/TemplateDropUp/TemplateDropUpItem.vue'), 'utf8');
+        const alertFactorySrc = readFileSync(resolve(repoRoot, 'frontend/components/Alerts/AlertFactory.vue'), 'utf8');
+        const delPhp = readFileSync(resolve(repoRoot, 'deletetemplate.php'), 'utf8');
+        expect(menuSrc).toContain('v-if="!templatesLoaded"');
+        expect(menuSrc).toContain('!templateError && templatePreviews.length === 0');
+        expect(menuSrc).toContain('beforeUnmount()');
+        expect(dropupSrc).toContain('@click.prevent="selectTemplate"');
+        // Fable MF1: AlertFactory must NOT listen to template save/delete events (avoids red "undefined undefined" alert on save)
+        expect(alertFactorySrc).not.toContain('template-save-complete');
+        expect(alertFactorySrc).not.toContain('template-save-failed');
+        expect(alertFactorySrc).not.toContain('delete-template-failed');
+        expect(delPhp).toContain('RETURNING email_template_uuid');
     });
 });

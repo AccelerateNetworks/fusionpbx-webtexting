@@ -1,96 +1,185 @@
 <?php
-require_once __DIR__."/vendor/autoload.php";
+require_once __DIR__ . "/vendor/autoload.php";
 require_once "root.php";
 require_once "resources/require.php";
 require_once "resources/check_auth.php";
 
 header("Content-Type: application/json");
 
-foreach ($_SESSION['user']['extension'] as $ext) {
-    if ($ext['extension_uuid'] == $_GET['extension_uuid']) {
+const WEBTEXTING_TEMPLATE_MAX_NAME_LEN = 120;
+const WEBTEXTING_TEMPLATE_MAX_BODY_LEN = 1600;
+const WEBTEXTING_TEMPLATE_MAX_META_LEN = 255;
+
+if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+    http_response_code(405);
+    echo json_encode(["error" => "method not allowed"], JSON_INVALID_UTF8_SUBSTITUTE);
+    die();
+}
+
+$payload = json_decode(file_get_contents('php://input'), true);
+if (!is_array($payload)) {
+    http_response_code(400);
+    echo json_encode(["error" => "invalid JSON body"], JSON_INVALID_UTF8_SUBSTITUTE);
+    die();
+}
+
+$extensionUUID = isset($payload['extension_uuid']) && is_string($payload['extension_uuid']) ? $payload['extension_uuid'] : '';
+$userUUID = isset($_SESSION['user_uuid']) && is_string($_SESSION['user_uuid']) ? $_SESSION['user_uuid'] : null;
+$extension = null;
+foreach ($_SESSION['user']['extension'] ?? [] as $ext) {
+    if (($ext['extension_uuid'] ?? '') === $extensionUUID) {
         $extension = $ext;
         break;
     }
 }
 
+if (session_status() === PHP_SESSION_ACTIVE) {
+    session_write_close();
+}
 
 if (!$extension) {
     http_response_code(400);
-    echo json_encode(array("error" => "invalid or unauthorized extension"));
+    echo json_encode(["error" => "invalid or unauthorized extension"], JSON_INVALID_UTF8_SUBSTITUTE);
     die();
 }
-if($_GET['template_uuid']){
 
-    //check if request has valid uuid
-    if($_GET['template_uuid']=='undefined'){
-
-    
-        //do an add template
-        $database = new database;
-        $sql = "INSERT INTO webtexting_message_templates (domain_uuid, template_language, template_category, template_subcategory, template_subject, template_body, template_type, template_enabled, template_description, template_name)  VALUES (:domain_uuid, :template_lang, :template_cat, :template_subcat, :template_subject, :template_body, :template_type, :template_enabled, :template_desc, :template_name)";
-        $parameters['domain_uuid'] = $domain_uuid;
-        $parameters['template_lang'] = $_GET['language'];
-        $parameters['template_cat'] = $_GET['category'];
-        $parameters['template_subcat'] = $_GET['subcategory'];
-        $parameters['template_subject'] = $_GET['subject'];
-        $parameters['template_body'] = $_GET['body'];
-        $parameters['template_type'] = $_GET['templateType'];
-        $parameters['template_enabled'] = $_GET['enabled'];
-        $parameters['template_desc'] = $_GET['description'];
-        $parameters['template_name'] = $_GET['templateName'];
-        $response = $database->execute($sql, $parameters);  
-         unset($parameters);
-
-        if($response) {
-            //message::add("Template Added.");
-            return $response;
-        } else {
-            //message::add("Error Creating Template.", 'negative');
-            http_response_code(400);
-            return $response;
-        }
+$strField = static function (array $src, string $key, int $maxLen): string {
+    if (!isset($src[$key]) || !is_string($src[$key])) {
+        return '';
     }
-    else{
-        //valid template_uuid = update instead of add
-        $database = new database;
-
-        $sql = "UPDATE webtexting_message_templates SET template_language = :template_lang, template_category = :template_cat, template_subcategory = :template_subcat, template_subject = :template_subject, template_body = :template_body, template_type = :template_type, template_enabled = :template_enabled, template_description = :template_desc,  template_name = :template_name        WHERE email_template_uuid = :template_uuid AND domain_uuid = :domain_uuid";
-            $parameters['template_uuid'] = $_GET['template_uuid'];
-            $parameters['domain_uuid'] = $domain_uuid;
-            $parameters['template_lang'] = $_GET['language'];
-            $parameters['template_cat'] = $_GET['category'];
-            $parameters['template_subcat'] = $_GET['subcategory'];
-            $parameters['template_subject'] = $_GET['subject'];
-            $parameters['template_body'] = $_GET['body'];
-            $parameters['template_type'] = $_GET['templateType'];
-            $parameters['template_enabled'] = $_GET['enabled'];
-            $parameters['template_desc'] = $_GET['description'];
-            $parameters['template_name'] = $_GET['templateName'];
-        if($database->execute($sql, $parameters)) {
-            //message::add("template edited.");        
-            unset($parameters);
-
-            return "Template edited.";
-        } else {
-            //message::add("error saving changes to template.", 'negative');     
-            http_response_code(400);   
-            unset($parameters);
-
-            return "Changes to template not saved due to server error.";
-
-        }
+    $val = trim($src[$key]);
+    if ($val === '') {
+        return '';
     }
-}
-else if(!$_GET['template_uuid']){
-   
-    
+    if (function_exists('mb_substr')) {
+        return mb_substr($val, 0, $maxLen, 'UTF-8');
+    }
+    return substr($val, 0, $maxLen);
+};
 
-    
-//      
-//         //do an edit template
-//         //$domain_uuid;
+$templateName = $strField($payload, 'templateName', WEBTEXTING_TEMPLATE_MAX_NAME_LEN);
+$body = $strField($payload, 'body', WEBTEXTING_TEMPLATE_MAX_BODY_LEN + 1);
+$bodyLen = function_exists('mb_strlen') ? mb_strlen($body, 'UTF-8') : strlen($body);
 
+if ($templateName === '' || $body === '') {
+    http_response_code(400);
+    echo json_encode(["error" => "Template name and body are required."], JSON_INVALID_UTF8_SUBSTITUTE);
+    die();
 }
-else{
-    //invalid request
+if ($bodyLen > WEBTEXTING_TEMPLATE_MAX_BODY_LEN) {
+    http_response_code(400);
+    echo json_encode(["error" => "Template body must be " . WEBTEXTING_TEMPLATE_MAX_BODY_LEN . " characters or fewer."], JSON_INVALID_UTF8_SUBSTITUTE);
+    die();
 }
+
+$rawEnabled = $payload['enabled'] ?? true;
+if (is_bool($rawEnabled)) {
+    $enabled = $rawEnabled ? 'true' : 'false';
+} else if (is_string($rawEnabled)) {
+    $lower = strtolower(trim($rawEnabled));
+    $enabled = ($lower === 'false' || $lower === '0' || $lower === 'no') ? 'false' : 'true';
+} else {
+    $enabled = $rawEnabled ? 'true' : 'false';
+}
+
+$language = $strField($payload, 'language', WEBTEXTING_TEMPLATE_MAX_META_LEN);
+$category = $strField($payload, 'category', WEBTEXTING_TEMPLATE_MAX_META_LEN);
+$subcategory = $strField($payload, 'subcategory', WEBTEXTING_TEMPLATE_MAX_META_LEN);
+$subject = $strField($payload, 'subject', WEBTEXTING_TEMPLATE_MAX_META_LEN);
+$templateType = $strField($payload, 'templateType', WEBTEXTING_TEMPLATE_MAX_META_LEN);
+if ($templateType === '') {
+    $templateType = 'Quick Response';
+}
+$description = $strField($payload, 'description', WEBTEXTING_TEMPLATE_MAX_META_LEN);
+
+$rawUuid = isset($payload['template_uuid']) && is_string($payload['template_uuid']) ? trim($payload['template_uuid']) : '';
+$isCreate = ($rawUuid === '' || strtolower($rawUuid) === 'undefined' || strtolower($rawUuid) === 'null');
+
+$database = new database;
+
+if ($isCreate) {
+    $newUuid = uuid();
+    $sql = "INSERT INTO webtexting_message_templates
+            (email_template_uuid, domain_uuid, template_language, template_category, template_subcategory, template_subject, template_body, template_type, template_enabled, template_description, template_name, insert_date, insert_user, update_date, update_user)
+            VALUES
+            (:email_template_uuid, :domain_uuid, :template_lang, :template_cat, :template_subcat, :template_subject, :template_body, :template_type, :template_enabled, :template_desc, :template_name, NOW(), :insert_user, NOW(), :update_user)";
+    $parameters = [
+        'email_template_uuid' => $newUuid,
+        'domain_uuid' => $domain_uuid,
+        'template_lang' => $language,
+        'template_cat' => $category,
+        'template_subcat' => $subcategory,
+        'template_subject' => $subject,
+        'template_body' => $body,
+        'template_type' => $templateType,
+        'template_enabled' => $enabled,
+        'template_desc' => $description,
+        'template_name' => $templateName,
+        'insert_user' => $userUUID,
+        'update_user' => $userUUID,
+    ];
+    $ok = $database->execute($sql, $parameters);
+    unset($parameters);
+    if ($ok === false) {
+        error_log("webtexting message-templates.php insert error: " . ($database->message['message'] ?? 'unknown'));
+        http_response_code(500);
+        echo json_encode(["error" => "Failed to create template."], JSON_INVALID_UTF8_SUBSTITUTE);
+        die();
+    }
+    echo json_encode([
+        "ok" => true,
+        "action" => "created",
+        "email_template_uuid" => $newUuid,
+    ], JSON_INVALID_UTF8_SUBSTITUTE);
+    die();
+}
+
+if (preg_match('/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/', $rawUuid) !== 1) {
+    http_response_code(400);
+    echo json_encode(["error" => "invalid template_uuid"], JSON_INVALID_UTF8_SUBSTITUTE);
+    die();
+}
+
+$sql = "UPDATE webtexting_message_templates
+        SET template_language = :template_lang,
+            template_category = :template_cat,
+            template_subcategory = :template_subcat,
+            template_subject = :template_subject,
+            template_body = :template_body,
+            template_type = :template_type,
+            template_enabled = :template_enabled,
+            template_description = :template_desc,
+            template_name = :template_name,
+            update_date = NOW(),
+            update_user = :update_user
+        WHERE email_template_uuid = :template_uuid
+          AND domain_uuid = :domain_uuid
+        RETURNING email_template_uuid";
+$parameters = [
+    'template_uuid' => $rawUuid,
+    'domain_uuid' => $domain_uuid,
+    'template_lang' => $language,
+    'template_cat' => $category,
+    'template_subcat' => $subcategory,
+    'template_subject' => $subject,
+    'template_body' => $body,
+    'template_type' => $templateType,
+    'template_enabled' => $enabled,
+    'template_desc' => $description,
+    'template_name' => $templateName,
+    'update_user' => $userUUID,
+];
+$updated = $database->select($sql, $parameters, 'row');
+unset($parameters);
+
+if (!$updated) {
+    http_response_code(404);
+    echo json_encode(["error" => "Template not found or could not be updated."], JSON_INVALID_UTF8_SUBSTITUTE);
+    die();
+}
+
+echo json_encode([
+    "ok" => true,
+    "action" => "updated",
+    "email_template_uuid" => $rawUuid,
+], JSON_INVALID_UTF8_SUBSTITUTE);

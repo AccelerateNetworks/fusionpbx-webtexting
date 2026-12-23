@@ -8,6 +8,7 @@ import moment from "moment";
 import {v4 as uuidv4} from 'uuid';
 import { normalizeOutboundNumber } from "../../lib/phoneSearch";
 import { saveDraft, loadDraft, clearDraft } from "../../lib/drafts";
+import { isTemplateEnabled } from "../../lib/loadTemplates";
 
 type PendingAttachment = {
   file: File;
@@ -49,6 +50,8 @@ export default {
     pendingAttachments: PendingAttachment[];
     state: GlobalState;
     templates: Array<Object>;
+    templatesLoading: boolean;
+    templatesError: string;
     isSendingNewMessage: boolean;
     _windowClickHandler: ((event: MouseEvent) => void) | null;
     _handlers: Record<string, any>;
@@ -59,6 +62,8 @@ export default {
       pendingAttachments: [],
       state: state,
       templates: [],
+      templatesLoading: false,
+      templatesError: "",
       isSendingNewMessage: false,
       _windowClickHandler: null,
       _handlers: {},
@@ -129,9 +134,14 @@ export default {
   },
   methods: {
     loadTemplates() {
-      document.getElementById("myDropdown").classList.toggle("show");
-      if (this.templates.length === 0) {
-        emitter.emit("load-templates", {});
+      const dropdown = document.getElementById("myDropdown");
+      if (dropdown) {
+        dropdown.classList.toggle("show");
+        if (dropdown.classList.contains("show")) {
+          this.templatesLoading = true;
+          this.templatesError = "";
+          emitter.emit("load-templates", {});
+        }
       }
     },
     keypress(e: KeyboardEvent) {
@@ -540,16 +550,37 @@ export default {
     window.addEventListener("click", this._windowClickHandler);
 
     const onDropup = (payload: string) => {
-      this.enteredText = payload;
-    };
-    const onTemplates = (payload: Array<TemplateDropUpProps>) => {
-      if (payload.length > 0) {
-        this.templates = payload;
+      const text = typeof payload === "string" ? payload : "";
+      if (this.enteredText.trim().length === 0) {
+        this.enteredText = text;
+      } else {
+        this.enteredText = `${this.enteredText}\n${text}`;
       }
+      const dropdown = document.getElementById("myDropdown");
+      if (dropdown) {
+        dropdown.classList.remove("show");
+      }
+      this.$nextTick(() => {
+        const tb = this.$refs.textbox as HTMLTextAreaElement | undefined;
+        if (tb) {
+          tb.focus();
+        }
+      });
+    };
+    const onTemplates = (payload: Array<any>) => {
+      const list = Array.isArray(payload) ? payload : [];
+      this.templates = list.filter((tpl) => isTemplateEnabled(tpl));
+      this.templatesLoading = false;
+      this.templatesError = "";
+    };
+    const onTemplatesFailed = (err: { message?: string }) => {
+      this.templatesLoading = false;
+      this.templatesError = err?.message || "Failed to load quick responses.";
     };
     this._handlers = {
       "dropup-selection-recieved": onDropup,
       "backfill-template-complete": onTemplates,
+      "templates-load-failed": onTemplatesFailed,
     };
     for (const [evt, fn] of Object.entries(this._handlers)) {
       emitter.on(evt, fn);
@@ -643,11 +674,20 @@ export default {
         </button>
         <div class="dropmedown dropup">
           <div id="myDropdown" class="dropdown-content-menu">
+            <div v-if="templatesLoading && templates.length === 0" class="dropdown-content-item text-muted">
+              Loading quick responses...
+            </div>
+            <div v-else-if="templatesError && templates.length === 0" class="dropdown-content-item text-danger">
+              {{ templatesError }}
+            </div>
+            <div v-else-if="templates.length === 0" class="dropdown-content-item text-muted">
+              No quick responses yet
+            </div>
             <TemplateDropUpItem
-              v-for="message in this.templates"
+              v-for="message in templates"
               :templateName="message.template_name"
               :templateText="message.template_body"
-              :key="message.template_name"
+              :key="message.email_template_uuid || message.template_name"
             />
           </div>
         </div>
@@ -777,8 +817,9 @@ export default {
   display: none;
   position: absolute;
   background-color: #f1f1f1;
-  min-width: 160px;
-  overflow: auto;
+  min-width: 180px;
+  max-height: 240px;
+  overflow-y: auto;
   box-shadow: 0px 8px 16px 0px rgba(0, 0, 0, 0.2);
   z-index: 1;
   bottom: 4rem;
