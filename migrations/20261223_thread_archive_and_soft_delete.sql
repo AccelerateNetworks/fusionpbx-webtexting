@@ -12,4 +12,10 @@ ALTER TABLE webtexting_threads
 CREATE INDEX IF NOT EXISTS idx_webtexting_threads_domain_local_last_msg
     ON webtexting_threads (domain_uuid, local_number, last_message DESC);
 
+CREATE INDEX IF NOT EXISTS idx_webtexting_messages_domain_ext_stamp
+    ON webtexting_messages (domain_uuid, extension_uuid, start_stamp DESC);
+
+CREATE INDEX IF NOT EXISTS idx_webtexting_last_seen_domain_ext_thread
+    ON webtexting_threads_last_seen (domain_uuid, extension_uuid, thread_uuid);
+
 COMMIT;

@@ -94,10 +94,12 @@ if ($domains_processed == 1 && isset($database)) {
 			CONSTRAINT webtexting_messages_templates_pkey PRIMARY KEY (email_template_uuid)
 		)");
 
-	//webtexting_threads archive & soft-delete watermark columns (#59, #92, #106). idempotent.
+	//webtexting_threads archive & soft-delete watermark columns (#59, #92, #106) and unread indexes (#49). idempotent.
 		$database->execute("ALTER TABLE webtexting_threads ADD COLUMN IF NOT EXISTS archived_at timestamptz");
 		$database->execute("ALTER TABLE webtexting_threads ADD COLUMN IF NOT EXISTS deleted_at timestamptz");
 		$database->execute("CREATE INDEX IF NOT EXISTS idx_webtexting_threads_domain_local_last_msg ON webtexting_threads (domain_uuid, local_number, last_message DESC)");
+		$database->execute("CREATE INDEX IF NOT EXISTS idx_webtexting_messages_domain_ext_stamp ON webtexting_messages (domain_uuid, extension_uuid, start_stamp DESC)");
+		$database->execute("CREATE INDEX IF NOT EXISTS idx_webtexting_last_seen_domain_ext_thread ON webtexting_threads_last_seen (domain_uuid, extension_uuid, thread_uuid)");
 
 		unset($webtexting_execute, $default_applied, $unique_applied);
 }

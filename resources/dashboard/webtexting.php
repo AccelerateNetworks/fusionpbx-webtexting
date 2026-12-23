@@ -1,79 +1,133 @@
 <?php
-//create assigned extensions array
 
-	if (is_array($_SESSION['user']['extension'])) {
-		foreach ($_SESSION['user']['extension'] as $assigned_extension) {
-			$assigned_extensions[$assigned_extension['extension_uuid']] = $assigned_extension['user'];
+// Includes
+	require_once dirname(__DIR__, 4) . "/resources/require.php";
+	require_once "resources/check_auth.php";
+	require_once dirname(__DIR__, 2) . "/src/DashboardHelper.php";
+
+// Execute inside an isolated closure so local variables never leak into core/dashboard/index.php
+	echo (static function (
+		$db,
+		$settingsObj,
+		string $domainUuid,
+		string $projectPath,
+		$widgetName,
+		$widgetIcon,
+		$widgetChartType,
+		$widgetDetailsState,
+		$widgetNumberBg,
+		$widgetNumberFg
+	): string {
+		$hasError = false;
+		$smsExtensions = [];
+		$totalUnread = 0;
+
+		try {
+			if (!is_object($db)) {
+				$db = new database;
+			}
+
+			$assigned = DashboardHelper::assignedExtensions($_SESSION['user']['extension'] ?? null);
+
+			$destinations = [];
+			if (!empty($assigned) && $domainUuid !== '') {
+				$sql = "SELECT d.extension_uuid, d.phone_number, COALESCE(e.description, '') AS description
+						FROM webtexting_destinations d
+						LEFT JOIN v_extensions e
+						  ON e.domain_uuid = d.domain_uuid
+						 AND e.extension_uuid = d.extension_uuid
+						WHERE d.domain_uuid = :domain_uuid";
+				$rows = $db->select($sql, ['domain_uuid' => $domainUuid], 'all');
+				if ($rows === false) {
+					$hasError = true;
+					$errMsg = is_array($db->message ?? null) ? ($db->message['message'] ?? 'unknown database error') : 'unknown database error';
+					error_log("webtexting dashboard destinations query failed: {$errMsg}");
+				} elseif (is_array($rows)) {
+					foreach ($rows as $row) {
+						if (!empty($row['extension_uuid'])) {
+							$destinations[$row['extension_uuid']] = $row;
+						}
+					}
+				}
+			}
+
+			$unreadSql = DashboardHelper::buildUnreadCountSql();
+			foreach ($assigned as $ext) {
+				$extUuid = $ext['extension_uuid'];
+				if (!isset($destinations[$extUuid])) {
+					continue;
+				}
+				$dest = $destinations[$extUuid];
+				$rawPhone = (string)($dest['phone_number'] ?? '');
+				$localNumber = DashboardHelper::normalizeDestinationNumber($rawPhone);
+				$unread = 0;
+				$extUnreadError = false;
+
+				if ($localNumber !== '' && $domainUuid !== '') {
+					$countRow = $db->select($unreadSql, [
+						'domain_uuid' => $domainUuid,
+						'extension_uuid' => $extUuid,
+						'local_number' => $localNumber,
+					], 'row');
+					if ($countRow === false) {
+						$hasError = true;
+						$extUnreadError = true;
+						$errMsg = is_array($db->message ?? null) ? ($db->message['message'] ?? 'unknown database error') : 'unknown database error';
+						error_log("webtexting dashboard unread count failed for ext {$extUuid}: {$errMsg}");
+					} elseif (is_array($countRow) && isset($countRow['unread_count'])) {
+						$unread = max(0, (int)$countRow['unread_count']);
+					}
+				}
+
+				$totalUnread += $unread;
+				$desc = trim((string)($dest['description'] ?? ''));
+				if ($desc === '') {
+					$desc = trim($ext['description']);
+				}
+				$smsExtensions[] = [
+					'extension_uuid' => $extUuid,
+					'user' => $ext['user'],
+					'phone_display' => DashboardHelper::formatPhoneDisplay($rawPhone),
+					'description' => $desc !== '' ? $desc : 'N/A',
+					'unread' => $extUnreadError ? null : $unread,
+					'unread_error' => $extUnreadError,
+					'url' => rtrim($projectPath, '/') . '/app/webtexting/threadlist.php?extension_uuid=' . rawurlencode($extUuid),
+				];
+			}
+		} catch (\Throwable $e) {
+			$hasError = true;
+			error_log("webtexting dashboard unexpected error: " . $e->getMessage());
 		}
-	}
-	unset($assigned_extension);
-echo "<div class='hud_box'>\n";
-echo "<div class='hud_content'>\n";
-echo "	<span class=''><a onclick=\"document.location.href='".PROJECT_PATH."/app/webtexting/index.php'\">".'Webtexting'."</a></span>";
 
-if(sizeof($_SESSION['user']['extension']) <1){
-	echo "<table style='width: 100%;'>";
-	echo "<tr>";
-	echo "<td class='".$row_style[$i % 2]." hud_text' colspan='2'> No extensions assigned to user. Please contact support@acceleratenetworks.com or call ". "<a href='tel:1-206-858-8757'>1-206-858-8757</a>"." to get started!</td>";
-	echo "</tr>";
-	echo "</table>";
-	echo "</div>";
-	echo "</div>";
-}
-else{
+		$primaryUrl = DashboardHelper::primaryTargetUrl($projectPath, $smsExtensions);
+		$hasSettings = is_object($settingsObj) && method_exists($settingsObj, 'get');
 
-
-$sql = "SELECT extension_uuid, phone_number FROM webtexting_destinations WHERE domain_uuid = :domain_uuid";
-$parameters['domain_uuid'] = $domain_uuid;
-foreach($database->select($sql, $parameters, 'all') as $d) {
-    $smsenabled_extensions[$d['extension_uuid']] = $d;
-}
-unset($parameters);
-foreach($smsenabled_extensions as $ext_for_desc) {
-    $sql = "SELECT description FROM v_extensions WHERE domain_uuid = :domain_uuid AND extension_uuid = :extension_uuid";
-    $parameters['domain_uuid'] = $domain_uuid;
-	$parameters['extension_uuid'] = $ext_for_desc['extension_uuid'];
-	$result = $database->select($sql, $parameters, 'row');
-	if($result['description']) {
-		$smsenabled_extensions[$ext_for_desc['extension_uuid']]['description'] = $result['description'];
-	}
-	else {
-		$smsenabled_extensions[$ext_for_desc['extension_uuid']]['description'] = 'N/A';
-	}
-}
-$matched_smsenabled_extensions=0;
-echo "<table class='tr_hover' style='width: 100%;'>";
-echo "<tr>";
-echo "<th class='hud_heading' width='15%'>Extension</th>";
-echo "<th class='hud_heading' width='25%'>Phone Number</th>";
-echo "<th class='hud_heading' width='40%'>Description</th>";
-echo "<th class='hud_heading' width='40%'>Actions</th>";
-
-echo "</tr>";
-$i=0;
-$row_style[0] = "row_style0";
-$row_style[1] = "row_style1";
-
-foreach($_SESSION['user']['extension'] as $extension) {
-	if($extension['user_context'] != $_SESSION['domain_name']) {
-		continue;
-	}
-	else if(!$smsenabled_extensions[$extension['extension_uuid']]){
-		continue;
-	}
-	
-	echo "<tr href='../../app/webtexting/threadlist.php?extension_uuid=".$extension['extension_uuid']."' >";
-	echo "<td class='".$row_style[$i % 2]." hud_text'><a href='../../app/webtexting/threadlist.php?extension_uuid=".$extension['extension_uuid']."'>".$extension['user']."</a></td>";
-	echo "<td class='".$row_style[$i % 2]." hud_text'><a href='../../app/webtexting/threadlist.php?extension_uuid=".$extension['extension_uuid']."'>".$smsenabled_extensions[$extension['extension_uuid']]['phone_number']."</a></td>";
-	echo "<td class='".$row_style[$i % 2]." hud_text'><a href='../../app/webtexting/threadlist.php?extension_uuid=".$extension['extension_uuid']."'>".$smsenabled_extensions[$extension['extension_uuid']]['description']."</a></td>";
-	echo "<td class='".$row_style[$i % 2]." hud_text'><button class='btn btn-default'><span>Start Texting</span></button></td>";
-
-	echo "</tr>";
-	$i++;
-}
-
-echo "</table>";
-echo "</div>\n";
-echo "</div>\n";	
-}
+		return DashboardHelper::renderWidget([
+			'label' => !empty($widgetName) ? (string)$widgetName : 'Web Texting',
+			'icon' => !empty($widgetIcon) ? (string)$widgetIcon : 'fa-solid fa-comments',
+			'chart_type' => !empty($widgetChartType) ? (string)$widgetChartType : 'icon',
+			'details_state' => !empty($widgetDetailsState) ? (string)$widgetDetailsState : 'hidden',
+			'number_background_color' => $widgetNumberBg,
+			'number_text_color' => $widgetNumberFg,
+			'primary_url' => $primaryUrl,
+			'total_unread' => $totalUnread,
+			'has_error' => $hasError,
+			'extensions' => $smsExtensions,
+			'chart_main_color' => $hasSettings ? ($settingsObj->get('theme', 'dashboard_missed_calls_chart_main_color') ?? '#0292ff') : '#0292ff',
+			'chart_sub_color' => $hasSettings ? ($settingsObj->get('theme', 'dashboard_missed_calls_chart_sub_color') ?? '#d4d4d4') : '#d4d4d4',
+			'chart_border_color' => $hasSettings ? ($settingsObj->get('theme', 'dashboard_chart_border_color') ?? '') : '',
+			'chart_border_width' => $hasSettings ? ($settingsObj->get('theme', 'dashboard_chart_border_width') ?? '0') : '0',
+		]);
+	})(
+		$database ?? null,
+		$settings ?? null,
+		(string)($_SESSION['domain_uuid'] ?? ($domain_uuid ?? '')),
+		defined('PROJECT_PATH') ? (string)PROJECT_PATH : '',
+		$widget_name ?? null,
+		$widget_icon ?? null,
+		$widget_chart_type ?? null,
+		$widget_details_state ?? null,
+		$widget_number_background_color ?? null,
+		$widget_number_text_color ?? null
+	);
 ?>

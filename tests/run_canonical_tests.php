@@ -7,6 +7,7 @@ require_once __DIR__ . '/../src/MessageSearchHelper.php';
 require_once __DIR__ . '/../src/ThreadLifecycleHelper.php';
 require_once __DIR__ . '/../src/EmailReplyHelper.php';
 require_once __DIR__ . '/../src/UploadHelper.php';
+require_once __DIR__ . '/../src/DashboardHelper.php';
 
 $raw = file_get_contents(__DIR__ . '/vectors/numbers.json');
 if ($raw === false) {
@@ -280,9 +281,137 @@ $assertSame(null, UploadHelper::normalizeContentType('not-a-mime'), '#61 malform
 $assertSame(null, UploadHelper::normalizeContentType(''), '#61 empty MIME returns null');
 $assertSame(null, UploadHelper::normalizeContentType(12345), '#61 non-string MIME returns null');
 
+// ---- #49 DashboardHelper (FusionPBX 5.3+ dashboard widget & shared unread SQL) ----
+$assertSame([], DashboardHelper::assignedExtensions(null), '#49 null session extensions safe');
+$assertSame([], DashboardHelper::assignedExtensions('bad'), '#49 non-array session extensions safe');
+$assigned = DashboardHelper::assignedExtensions([
+    ['extension_uuid' => 'ext-1', 'user' => '1001', 'user_context' => 'acme.pbx', 'description' => 'Sales'],
+    ['extension_uuid' => 'ext-1', 'user' => '1001', 'user_context' => 'acme.pbx', 'description' => 'Dup'],
+    ['extension_uuid' => 'ext-2', 'user' => '1002', 'user_context' => 'custom.ctx', 'description' => 'Custom Context'],
+    ['extension_uuid' => 'ext-3', 'user' => '1003', 'user_context' => 'acme.pbx'],
+]);
+$assertSame(3, count($assigned), '#49 deduplicates extension_uuid without dropping custom user_context');
+$assertSame('ext-1', $assigned[0]['extension_uuid'], '#49 keeps first ext-1');
+$assertSame('ext-2', $assigned[1]['extension_uuid'], '#49 keeps ext-2 with custom user_context');
+$assertSame('', $assigned[2]['description'], '#49 missing description defaults to empty string');
+
+$assertSame('12065550100', DashboardHelper::normalizeDestinationNumber('+12065550100'), '#49 strips + and canonicalizes destination');
+$assertSame('12065550100', DashboardHelper::normalizeDestinationNumber('206-555-0100'), '#49 canonicalizes 10-digit NANP destination');
+$assertSame('447700900123', DashboardHelper::normalizeDestinationNumber('+447700900123'), '#49 strips + on international destination');
+$assertSame('', DashboardHelper::normalizeDestinationNumber('   '), '#49 blank destination returns empty string');
+$assertSame('(206) 555-0100', DashboardHelper::formatPhoneDisplay('12065550100'), '#49 formats 11-digit NANP for display');
+$assertSame('(206) 555-0100', DashboardHelper::formatPhoneDisplay('2065550100'), '#49 formats 10-digit NANP for display');
+$assertSame('(206) 555-0100', DashboardHelper::formatPhoneDisplay('+1 (206) 555-0100'), '#49 formats decorated +1 NANP for display');
+$assertSame('12345', DashboardHelper::formatPhoneDisplay('12345'), '#49 preserves short code verbatim');
+
+$assertSame('/app/webtexting/index.php', DashboardHelper::primaryTargetUrl('', []), '#49 zero extensions -> index.php');
+$assertSame('/app/webtexting/threadlist.php?extension_uuid=ext-1', DashboardHelper::primaryTargetUrl('', [['extension_uuid' => 'ext-1']]), '#49 single extension -> direct threadlist');
+$assertSame('/app/webtexting/threadlist.php?extension_uuid=a%20b%26c', DashboardHelper::primaryTargetUrl('', [['extension_uuid' => 'a b&c']]), '#49 rawurlencodes extension_uuid');
+$assertSame('/pbx/app/webtexting/index.php', DashboardHelper::primaryTargetUrl('/pbx/', [['extension_uuid' => 'ext-1', 'unread' => 0], ['extension_uuid' => 'ext-2', 'unread' => 0]]), '#49 multi extension with 0 unread -> index.php');
+$assertSame('/pbx/app/webtexting/threadlist.php?extension_uuid=ext-2', DashboardHelper::primaryTargetUrl('/pbx/', [['extension_uuid' => 'ext-1', 'unread' => 0], ['extension_uuid' => 'ext-2', 'unread' => 3]]), '#49 multi extension with single unread -> deep-link');
+$assertSame('/pbx/app/webtexting/index.php', DashboardHelper::primaryTargetUrl('/pbx/', [['extension_uuid' => 'ext-1', 'unread' => 1], ['extension_uuid' => 'ext-2', 'unread' => 2]]), '#49 multi extension with multiple unread -> index.php');
+
+$assertSame('#0292ff', DashboardHelper::sanitizeHexColor('#0292ff', '#ffffff'), '#49 valid 6-digit hex accepted');
+$assertSame('#fff', DashboardHelper::sanitizeHexColor('#fff', '#000000'), '#49 valid 3-digit hex accepted');
+$assertSame('#ffffff', DashboardHelper::sanitizeHexColor('#12345', '#ffffff'), '#49 invalid 5-digit hex rejected');
+$assertSame('#ffffff', DashboardHelper::sanitizeHexColor("#0292ff\n", '#ffffff'), '#49 trailing newline rejected');
+$assertSame('#ffffff', DashboardHelper::sanitizeHexColor(['#0292ff'], '#ffffff'), '#49 array color rejected');
+$assertSame('#ffffff', DashboardHelper::sanitizeHexColor('red; onclick=alert(1)', '#ffffff'), '#49 CSS injection rejected');
+
+$assertSame('fas fa-solid fa-comments', DashboardHelper::normalizeIconClass('fa-solid fa-comments'), '#49 icon class guarantees fas for core styling');
+$assertSame('fas fa-envelope', DashboardHelper::normalizeIconClass('fas fa-envelope'), '#49 existing fas not duplicated');
+$assertSame('fas fa-comments', DashboardHelper::normalizeIconClass(''), '#49 empty icon falls back');
+
+$unreadSql = DashboardHelper::buildUnreadCountSql();
+preg_match_all('/(?<!:):([a-z_]+)/', $unreadSql, $phMatches);
+$uniquePh = array_values(array_unique($phMatches[1]));
+sort($uniquePh);
+$assertSame(['domain_uuid', 'extension_uuid', 'local_number'], $uniquePh, '#49 unread SQL placeholders exact match');
+$assertSame(true, strpos($unreadSql, "direction = 'incoming'") !== false, '#49 unread SQL filters incoming');
+$assertSame(true, strpos($unreadSql, "direction = 'outgoing'") !== false, '#49 unread SQL clears unread on outgoing reply');
+$assertSame(true, strpos($unreadSql, 'COUNT(DISTINCT m.message_uuid)') !== false, '#49 unread SQL deduplicates messages across duplicate threads');
+$assertSame(true, strpos($unreadSql, 'GREATEST(') !== false, '#49 unread SQL uses GREATEST watermark');
+$assertSame(true, strpos($unreadSql, "INTERVAL '90 days'") !== false, '#49 unread SQL enforces 90-day floor');
+$assertSame(true, strpos($unreadSql, 'archived_at IS NULL') !== false, '#49 unread SQL excludes archived threads');
+$assertSame(true, strpos($unreadSql, 'deleted_at') !== false, '#49 unread SQL respects soft-delete watermark');
+
+$threadSqlSolo = DashboardHelper::buildThreadUnreadSql(false, true);
+$assertSame(true, strpos($threadSqlSolo, ':remote_number') !== false && strpos($threadSqlSolo, ':deleted_at') !== false, '#49 shared solo thread SQL includes remote_number and deleted_at');
+$threadSqlGroup = DashboardHelper::buildThreadUnreadSql(true, false);
+$assertSame(true, strpos($threadSqlGroup, ':group_uuid') !== false && strpos($threadSqlGroup, ':deleted_at') === false, '#49 shared group thread SQL includes group_uuid without deleted_at');
+
+// Verify renderWidget HTML output across chart types, details states, error state, and XSS payloads
+$iconHtml = DashboardHelper::renderWidget([
+    'label' => 'Web <script>alert(1)</script>',
+    'icon' => 'fa-solid fa-comments',
+    'chart_type' => 'icon',
+    'details_state' => 'hidden',
+    'primary_url' => '/app/webtexting/threadlist.php?extension_uuid=ext-1',
+    'total_unread' => 4,
+    'extensions' => [[
+        'user' => '1001<b>x</b>',
+        'phone_display' => '(206) 555-0100',
+        'description' => 'Sales "VIP" <img src=x>',
+        'unread' => 4,
+        'url' => '/app/webtexting/threadlist.php?extension_uuid=ext-1',
+    ]],
+]);
+$assertSame(false, strpos($iconHtml, '<script>alert(1)</script>') !== false, '#49 XSS in widget label escaped');
+$assertSame(false, strpos($iconHtml, '1001<b>x</b>') !== false, '#49 XSS in extension user escaped');
+$assertSame(false, strpos($iconHtml, '<img src=x>') !== false, '#49 XSS in description escaped');
+$assertSame(true, strpos($iconHtml, 'class="fas fa-solid fa-comments"') !== false, '#49 icon mode emits fas class for core CSS');
+$assertSame(true, strpos($iconHtml, '>4<') !== false, '#49 icon mode shows unread count');
+
+$errHtml = DashboardHelper::renderWidget([
+    'label' => 'Web Texting',
+    'chart_type' => 'number',
+    'details_state' => 'disabled',
+    'has_error' => true,
+    'total_unread' => 0,
+    'extensions' => [],
+]);
+$assertSame(true, strpos($errHtml, '>–<') !== false, '#49 error state renders en-dash instead of 0');
+$assertSame(false, strpos($errHtml, 'hud_details') !== false, '#49 disabled details omits hud_details');
+
+$doughnutHtml = DashboardHelper::renderWidget([
+    'label' => 'Web Texting',
+    'chart_type' => 'doughnut',
+    'details_state' => 'hidden',
+    'total_unread' => 2,
+    'extensions' => [],
+]);
+$assertSame(true, strpos($doughnutHtml, 'webtexting_new_messages_chart') !== false, '#49 doughnut mode renders chart canvas');
+$assertSame(true, strpos($doughnutHtml, 'No SMS-enabled extensions') !== false, '#49 empty state renders helpful support message');
+
+// Verify resources/dashboard/config.php contract for FusionPBX 5.3+
+$x = 0;
+$array = [];
+include __DIR__ . '/../resources/dashboard/config.php';
+$assertSame(1, $x, '#49 config.php leaves $x === 1 (incremented once between 2 widgets)');
+$assertSame(true, isset($array['dashboard_widgets']) && count($array['dashboard_widgets']) === 2, '#49 config.php defines 2 v_dashboard_widgets entries');
+$assertSame('webtexting/webtexting', $array['dashboard_widgets'][0]['widget_path'], '#49 primary widget path is webtexting/webtexting');
+$assertSame('dashboard/icon', $array['dashboard_widgets'][1]['widget_path'], '#49 shortcut widget path is dashboard/icon');
+$assertSame(['number', 'doughnut', 'icon'], $array['dashboard_widgets'][0]['widget_chart_type_options'], '#49 primary widget declares chart type options');
+$uuidRegex = '/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i';
+$seenUuids = [];
+foreach ($array['dashboard_widgets'] as $wIdx => $w) {
+    $wUuid = $w['dashboard_widget_uuid'] ?? '';
+    $assertSame(1, preg_match($uuidRegex, $wUuid), "#49 widget {$wIdx} has valid UUID");
+    $assertSame(false, isset($seenUuids[$wUuid]), "#49 widget {$wIdx} UUID is unique");
+    $seenUuids[$wUuid] = true;
+    $assertSame(3, count($w['dashboard_widget_groups']), "#49 widget {$wIdx} visible to superadmin/admin/user");
+    foreach ($w['dashboard_widget_groups'] as $gIdx => $g) {
+        $gUuid = $g['dashboard_widget_group_uuid'] ?? '';
+        $assertSame(1, preg_match($uuidRegex, $gUuid), "#49 widget {$wIdx} group {$gIdx} has valid UUID");
+        $assertSame(false, isset($seenUuids[$gUuid]), "#49 widget {$wIdx} group {$gIdx} UUID is unique");
+        $seenUuids[$gUuid] = true;
+        $assertSame($wUuid, $g['dashboard_widget_uuid'] ?? '', "#49 widget {$wIdx} group {$gIdx} references parent widget UUID");
+    }
+}
+
 if ($failures > 0) {
     fwrite(STDERR, sprintf("FAILED: %d failures, %d passed\n", $failures, $passed));
     exit(1);
 }
 
-echo sprintf("OK: %d Canonical + AdminRouting + MessageSearch + ThreadLifecycle + EmailReply + UploadHelper assertions passed (PHP %s)\n", $passed, PHP_VERSION);
+echo sprintf("OK: %d Canonical + AdminRouting + MessageSearch + ThreadLifecycle + EmailReply + UploadHelper + Dashboard assertions passed (PHP %s)\n", $passed, PHP_VERSION);
