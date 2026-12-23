@@ -28,12 +28,13 @@ type backfillQuery = {
 
 let fetching = false;
 
-export async function BackfillMessages(extensionUUID: string, remoteNumber?: string, group?: string) {
+export async function BackfillMessages(extensionUUID: string, remoteNumber?: string, group?: string): Promise<number> {
     if (fetching) {
         //console.log("[backfill.BackfillMessages] skipping duplicate backfill request");
-        return;
+        return -1;
     }
     fetching = true;
+    let fetchedCount = 0;
     try {
         let params: backfillQuery = { extension_uuid: extensionUUID };
         let key = remoteNumber ? remoteNumber : group;
@@ -59,6 +60,7 @@ export async function BackfillMessages(extensionUUID: string, remoteNumber?: str
         const response: BackfillResponse = await fetch('/app/webtexting/messages.php?' + new URLSearchParams(params).toString()).then(r => r.json());
         //console.log("[backfill.BackfillMessages] received", response.messages, "as backlog");
         if (response.messages) {
+            fetchedCount = response.messages.length;
             console.log("[backfill.BackfillMessages] received", response.messages.length, "message from backlog");
             for (let i = 0; i < response.messages.length; i++) {
                 let m = response.messages[i];
@@ -114,6 +116,7 @@ export async function BackfillMessages(extensionUUID: string, remoteNumber?: str
     } finally {
         fetching = false;
     }
+    return fetchedCount;
 }
 
 // Inserts a message into a conversation history sorted by timestamp,

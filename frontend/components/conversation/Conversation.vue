@@ -4,6 +4,15 @@ import { CPIM } from "../../lib/CPIM";
 import Message from "../message/Message.vue";
 import moment from "moment";
 import SendBox from "../SendBox/SendBox.vue";
+import {
+  buildHighlightSegments,
+  mergeConversationSearchResults,
+  MIN_MESSAGE_SEARCH_LEN,
+  searchConversationMessages,
+  SearchMessageHit,
+} from "../../lib/messageSearch";
+import { BackfillMessages } from "../../lib/backfill";
+import { parseUtcTimestamp } from "../../lib/timestamps";
 let fetchingActive = false;
 interface TestURLParams {
   extension_uuid: String;
@@ -162,6 +171,17 @@ export default {
       conversationKey: conversationKey,
       messages: new Array<MessageData>(),
       showAllGroupMembers: false,
+      searchOpen: false,
+      searchQuery: "",
+      searchExecutedQuery: "",
+      searchResults: [] as SearchMessageHit[],
+      searchHasMore: false,
+      searchLoading: false,
+      searchError: "",
+      searchStatusNote: "",
+      _searchTimer: null as ReturnType<typeof setTimeout> | null,
+      _searchAbortController: null as AbortController | null,
+      _searchRequestId: 0,
       _observer: null as IntersectionObserver | null,
       _handlers: {} as Record<string, any>,
       _touchHandlers: null as null | { el: Element; start: any; move: any; end: any },
@@ -280,6 +300,7 @@ export default {
   },
   watch: {
     remoteNumber: async function (rN) {
+      this.resetConversationSearch(true);
       this.messages = [];
       this.backfillAvailable = true;
       if (this.$route.query.number || this.remoteNumber) {
@@ -294,6 +315,7 @@ export default {
       }
     },
     groupUUID: function (gUUID) {
+      this.resetConversationSearch(true);
       this.messages = [];
       this.showAllGroupMembers = false;
       if (this.$route.query.group) {
@@ -306,6 +328,238 @@ export default {
     },
   },
   methods: {
+    toggleConversationSearch() {
+      if (this.searchOpen) {
+        this.resetConversationSearch(true);
+      } else {
+        this.searchOpen = true;
+        this.$nextTick(() => {
+          const input = this.$refs.convo_search_input as HTMLInputElement | undefined;
+          if (input) {
+            input.focus();
+          }
+        });
+      }
+    },
+    resetConversationSearch(closeBar = false) {
+      if (this._searchTimer) {
+        clearTimeout(this._searchTimer);
+        this._searchTimer = null;
+      }
+      if (this._searchAbortController) {
+        this._searchAbortController.abort();
+        this._searchAbortController = null;
+      }
+      this._searchRequestId += 1;
+      this.searchQuery = "";
+      this.searchExecutedQuery = "";
+      this.searchResults = [];
+      this.searchHasMore = false;
+      this.searchLoading = false;
+      this.searchError = "";
+      this.searchStatusNote = "";
+      if (closeBar) {
+        this.searchOpen = false;
+      }
+    },
+    onSearchInput() {
+      if (this._searchTimer) {
+        clearTimeout(this._searchTimer);
+        this._searchTimer = null;
+      }
+      const trimmed = this.searchQuery.trim();
+      if (!trimmed) {
+        this.resetConversationSearch(false);
+        return;
+      }
+      if (trimmed.length < MIN_MESSAGE_SEARCH_LEN) {
+        this.searchExecutedQuery = "";
+        this.searchResults = [];
+        this.searchHasMore = false;
+        this.searchError = "";
+        this.searchStatusNote = `Enter at least ${MIN_MESSAGE_SEARCH_LEN} characters to search.`;
+        return;
+      }
+      this.searchStatusNote = "";
+      this._searchTimer = setTimeout(() => {
+        this.runConversationSearch();
+      }, 250);
+    },
+    async runConversationSearch() {
+      if (this._searchTimer) {
+        clearTimeout(this._searchTimer);
+        this._searchTimer = null;
+      }
+      const trimmed = this.searchQuery.trim();
+      if (!trimmed) {
+        this.resetConversationSearch(false);
+        return;
+      }
+      if (trimmed.length < MIN_MESSAGE_SEARCH_LEN) {
+        this.searchExecutedQuery = "";
+        this.searchResults = [];
+        this.searchHasMore = false;
+        this.searchError = "";
+        this.searchStatusNote = `Enter at least ${MIN_MESSAGE_SEARCH_LEN} characters to search.`;
+        return;
+      }
+      const extUUID =
+        this.extension_uuid ||
+        (this.$route?.query?.extension_uuid as string) ||
+        "";
+      const activeGroup =
+        (this.$route?.query?.group as string) || this.groupUUID || "";
+      const activeNumber = activeGroup
+        ? ""
+        : ((this.$route?.query?.number as string) || this.remoteNumber || "");
+      if (!extUUID || (!activeGroup && !activeNumber)) {
+        return;
+      }
+
+      if (this._searchAbortController) {
+        this._searchAbortController.abort();
+      }
+      const controller = new AbortController();
+      this._searchAbortController = controller;
+      const requestId = ++this._searchRequestId;
+
+      this.searchLoading = true;
+      this.searchError = "";
+      this.searchStatusNote = "";
+
+      try {
+        const res = await searchConversationMessages({
+          extensionUUID: extUUID,
+          query: trimmed,
+          groupUUID: activeGroup || undefined,
+          remoteNumber: activeNumber || undefined,
+          signal: controller.signal,
+        });
+        if (requestId !== this._searchRequestId) {
+          return;
+        }
+        const loaded = this.state.conversations[this.conversationKey];
+        this.searchResults = mergeConversationSearchResults(
+          res.messages,
+          loaded,
+          trimmed
+        );
+        this.searchExecutedQuery = res.query || trimmed;
+        this.searchHasMore = res.hasMore;
+      } catch (err: any) {
+        if (err?.name === "AbortError" || requestId !== this._searchRequestId) {
+          return;
+        }
+        this.searchError = err?.message || "Failed to search messages.";
+        this.searchResults = [];
+        this.searchHasMore = false;
+      } finally {
+        if (requestId === this._searchRequestId) {
+          this.searchLoading = false;
+          if (this._searchAbortController === controller) {
+            this._searchAbortController = null;
+          }
+        }
+      }
+    },
+    highlightSearchSegments(text: string) {
+      return buildHighlightSegments(text, this.searchExecutedQuery || this.searchQuery);
+    },
+    formatSearchHitTimestamp(raw: string): string {
+      const parsed = parseUtcTimestamp(raw);
+      return parsed ? parsed.local().format("MMM D, YYYY h:mm A") : "";
+    },
+    formatSearchHitSender(hit: SearchMessageHit): string {
+      if (hit.direction === "outgoing") {
+        return "You";
+      }
+      if (!this.groupUUID && !this.$route?.query?.group && this.title) {
+        return String(this.title);
+      }
+      return hit.from_number || "Contact";
+    },
+    findMessageWrapper(messageId: string): HTMLElement | null {
+      const container = this.$refs.message_container as HTMLElement | undefined;
+      if (!container || !messageId) {
+        return null;
+      }
+      const wrappers = container.querySelectorAll(".message-wrapper[data-message-id]");
+      for (const el of Array.from(wrappers)) {
+        if (el.getAttribute("data-message-id") === messageId) {
+          return el as HTMLElement;
+        }
+      }
+      return null;
+    },
+    scrollAndFlashMessage(targetEl: HTMLElement) {
+      targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
+      targetEl.classList.remove("search-jump-highlight");
+      void targetEl.offsetWidth;
+      targetEl.classList.add("search-jump-highlight");
+      setTimeout(() => {
+        targetEl.classList.remove("search-jump-highlight");
+      }, 2000);
+    },
+    async jumpToSearchHit(hit: SearchMessageHit) {
+      this.searchStatusNote = "";
+      if (!hit.message_uuid) {
+        return;
+      }
+      const existingEl = this.findMessageWrapper(hit.message_uuid);
+      if (existingEl) {
+        this.scrollAndFlashMessage(existingEl);
+        return;
+      }
+
+      // Backfill older pages until the matched message is loaded in the conversation (bounded to 20 pages)
+      const extUUID =
+        this.extension_uuid ||
+        (this.$route?.query?.extension_uuid as string) ||
+        "";
+      const activeGroup =
+        (this.$route?.query?.group as string) || this.groupUUID || "";
+      const activeNumber = activeGroup
+        ? ""
+        : ((this.$route?.query?.number as string) || this.remoteNumber || "");
+      const startKey = this.conversationKey;
+      if (!extUUID || (!activeGroup && !activeNumber)) {
+        this.searchStatusNote = "Scroll up to load older messages in this conversation.";
+        return;
+      }
+
+      this.searchStatusNote = "Loading older messages to jump to match...";
+      const MAX_JUMP_PAGES = 20;
+      for (let page = 0; page < MAX_JUMP_PAGES; page++) {
+        if (this.conversationKey !== startKey || !this.searchOpen) {
+          return;
+        }
+        const fetched = await BackfillMessages(
+          extUUID,
+          activeNumber || undefined,
+          activeGroup || undefined
+        );
+        if (this.conversationKey !== startKey || !this.searchOpen) {
+          return;
+        }
+        if (fetched === -1) {
+          // Another backfill is in flight; wait briefly and retry
+          await new Promise((r) => setTimeout(r, 200));
+          continue;
+        }
+        await this.$nextTick();
+        const loadedEl = this.findMessageWrapper(hit.message_uuid);
+        if (loadedEl) {
+          this.searchStatusNote = "";
+          this.scrollAndFlashMessage(loadedEl);
+          return;
+        }
+        if (fetched === 0) {
+          break;
+        }
+      }
+
+      this.searchStatusNote = "Match is further back in history — scroll up to load more messages.";
+    },
     getCurrentGroupName(groupId: string): string {
       const preview = this.state.previews?.get(groupId);
       const rawName =
@@ -386,6 +640,7 @@ export default {
     },
   },
   beforeUnmount() {
+    this.resetConversationSearch(true);
     if (this._observer) {
       this._observer.disconnect();
       this._observer = null;
@@ -434,7 +689,17 @@ export default {
           {{ activeGroupMembers.join(', ') }}
         </button>
       </div>
-      <div class="justify-content-end">
+      <div class="justify-content-end d-flex align-items-center">
+        <button
+          type="button"
+          class="white btn btn-large conversation-search-toggle"
+          :aria-expanded="searchOpen ? 'true' : 'false'"
+          aria-label="Search messages in this conversation"
+          title="Search conversation"
+          @click="toggleConversationSearch"
+        >
+          <span class="fas fa-search fa-fw"></span>
+        </button>
         <a
           v-if="contactEditLink"
           :href="contactEditLink"
@@ -460,6 +725,80 @@ export default {
         >
           <span class="fas fa-edit fa-fw"> </span>
         </a>
+      </div>
+    </div>
+    <div v-if="searchOpen" class="conversation-search-panel">
+      <form class="conversation-search-bar" @submit.prevent="runConversationSearch">
+        <input
+          ref="convo_search_input"
+          v-model="searchQuery"
+          type="search"
+          maxlength="200"
+          class="form-control form-control-sm conversation-search-input"
+          placeholder="Search messages in this conversation..."
+          aria-label="Search messages in this conversation"
+          @input="onSearchInput"
+          @keydown.esc="resetConversationSearch(true)"
+        />
+        <button
+          type="submit"
+          class="btn btn-sm btn-primary"
+          :disabled="searchLoading || searchQuery.trim().length < 2"
+        >
+          Search
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm btn-default"
+          aria-label="Close message search"
+          @click="resetConversationSearch(true)"
+        >
+          &times;
+        </button>
+      </form>
+      <div v-if="this.$route.query.group || groupUUID" class="conversation-search-meta">
+        Group search covers all received messages and currently loaded sent messages.
+      </div>
+      <div v-if="searchLoading" class="conversation-search-meta">Searching...</div>
+      <div v-else-if="searchError" class="conversation-search-error" role="alert">
+        {{ searchError }}
+      </div>
+      <div v-else-if="!searchExecutedQuery && searchStatusNote" class="conversation-search-meta">
+        {{ searchStatusNote }}
+      </div>
+      <div v-else-if="searchExecutedQuery" class="conversation-search-results-wrap">
+        <div class="conversation-search-meta">
+          <span v-if="searchResults.length === 0">
+            No messages matching "{{ searchExecutedQuery }}"
+          </span>
+          <span v-else>
+            {{ searchResults.length }}{{ searchHasMore ? "+" : "" }}
+            {{ searchResults.length === 1 ? "match" : "matches" }}
+          </span>
+          <span v-if="searchStatusNote" class="conversation-search-note">
+            &middot; {{ searchStatusNote }}
+          </span>
+        </div>
+        <div v-if="searchResults.length > 0" class="conversation-search-results">
+          <button
+            v-for="hit in searchResults"
+            :key="hit.message_uuid"
+            type="button"
+            class="conversation-search-hit"
+            @click="jumpToSearchHit(hit)"
+          >
+            <div class="conversation-search-hit-header">
+              <strong>{{ formatSearchHitSender(hit) }}</strong>
+              <span class="conversation-search-hit-time">{{ formatSearchHitTimestamp(hit.start_stamp) }}</span>
+            </div>
+            <div class="conversation-search-hit-body">
+              <template v-for="(seg, idx) in highlightSearchSegments(hit.body)" :key="idx">
+                <mark v-if="seg.match">{{ seg.text }}</mark>
+                <template v-else>{{ seg.text }}</template>
+              </template>
+            </div>
+          </button>
+        </div>
       </div>
     </div>
     <div class="messages">
@@ -560,6 +899,100 @@ export default {
 .group-members-toggle.expanded {
   white-space: normal;
   word-break: break-word;
+}
+
+.conversation-search-toggle {
+  background: transparent;
+  border: none;
+}
+
+.conversation-search-panel {
+  background: #f5f9fc;
+  border-bottom: 1px solid #d4e4f2;
+  padding: 0.45rem 0.65rem;
+}
+
+.conversation-search-bar {
+  display: flex;
+  gap: 0.4rem;
+  align-items: center;
+}
+
+.conversation-search-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.conversation-search-meta {
+  font-size: 0.8rem;
+  color: #556;
+  margin-top: 0.35rem;
+}
+
+.conversation-search-note {
+  color: #3178b1;
+}
+
+.conversation-search-error {
+  font-size: 0.82rem;
+  color: #c62828;
+  margin-top: 0.35rem;
+}
+
+.conversation-search-results {
+  max-height: 11rem;
+  overflow-y: auto;
+  margin-top: 0.35rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.conversation-search-hit {
+  text-align: left;
+  background: #fff;
+  border: 1px solid #d9e6f2;
+  border-radius: 0.35rem;
+  padding: 0.4rem 0.55rem;
+  cursor: pointer;
+}
+
+.conversation-search-hit:hover {
+  background: #eef6fd;
+  border-color: #5f9fd3;
+}
+
+.conversation-search-hit-header {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.78rem;
+  color: #3178b1;
+}
+
+.conversation-search-hit-time {
+  color: #777;
+  white-space: nowrap;
+}
+
+.conversation-search-hit-body {
+  font-size: 0.86rem;
+  color: #222;
+  white-space: pre-wrap;
+  word-break: break-word;
+  margin-top: 0.15rem;
+}
+
+.conversation-search-hit-body mark {
+  background: #fff176;
+  padding: 0 0.1em;
+  border-radius: 2px;
+}
+
+.search-jump-highlight {
+  outline: 2px solid #5f9fd3;
+  border-radius: 0.5rem;
+  background-color: rgba(95, 159, 211, 0.15);
 }
 
 .message-container {

@@ -31,6 +31,11 @@ import { insertMessageInHistory } from './lib/backfill';
 import { backfillFromTimestamp } from './lib/backfillFromTimestamp';
 import { addMessage, emitter, state } from './lib/global';
 import { CPIM } from './lib/CPIM';
+import {
+    buildHighlightSegments,
+    mergeConversationSearchResults,
+    searchConversationMessages,
+} from './lib/messageSearch';
 
 class MockStorage implements StorageLike {
     private data = new Map<string, string>();
@@ -636,5 +641,147 @@ describe('#80, #71, #85 Template & asset regression guards', () => {
         expect(createGroupPhp).toContain('http_response_code(500)');
         expect(createGroupPhp).toContain('ROLLBACK');
         expect(getGroupsPhp).not.toContain('e56b3909-6107-40c0-ac16-0ce0722aebce');
+    });
+
+    test('#67 Message search highlight segments, CPIM/server merge, endpoint fetch, and UI guards', async () => {
+        // Non-HTML highlight segments preserve literal characters (no XSS surface) and match case-insensitively
+        expect(buildHighlightSegments('Invoice <b>#42</b> paid invoice!', 'INVOICE')).toEqual([
+            { text: 'Invoice', match: true },
+            { text: ' <b>#42</b> paid ', match: false },
+            { text: 'invoice', match: true },
+            { text: '!', match: false },
+        ]);
+        expect(buildHighlightSegments('hello', '   ')).toEqual([{ text: 'hello', match: false }]);
+
+        // Merge server DB hits with loaded outbound group cpim.bodyText, deduped and newest-first
+        const groupCpim = new CPIM('https://files.example.com/g.txt', 'text/plain');
+        groupCpim.headers['Group-UUID'] = 'grp-1';
+        groupCpim.bodyText = 'Meet at invoice desk 3pm';
+
+        const merged = mergeConversationSearchResults(
+            [
+                {
+                    message_uuid: 'm-old',
+                    direction: 'incoming',
+                    from_number: '12065551212',
+                    to_number: '12065550100',
+                    start_stamp: '2026-12-10T10:00:00Z',
+                    body: 'Old invoice',
+                },
+            ],
+            [
+                {
+                    id: 'm-old',
+                    direction: 'incoming',
+                    contentType: 'text/plain',
+                    timestamp: moment.utc('2026-12-10T10:00:00Z'),
+                    from: '12065551212',
+                    to: '12065550100',
+                    body: 'Old invoice',
+                },
+                {
+                    id: 'm-new-group',
+                    direction: 'outgoing',
+                    contentType: 'message/cpim',
+                    timestamp: moment.utc('2026-12-12T15:00:00Z'),
+                    from: '12065550100',
+                    to: '12065550100',
+                    cpim: groupCpim,
+                },
+            ],
+            'invoice',
+        );
+        expect(merged.map((m) => m.message_uuid)).toEqual(['m-new-group', 'm-old']);
+
+        const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+            ok: true,
+            status: 200,
+            headers: new Headers({ 'content-type': 'application/json' }),
+            json: async () => ({
+                query: '100%',
+                count: 1,
+                hasMore: false,
+                messages: [
+                    {
+                        message_uuid: 'm-1',
+                        direction: 'incoming',
+                        from_number: '12065551212',
+                        to_number: '12065550100',
+                        start_stamp: '2026-12-12T10:00:00Z',
+                        body: '100% confirmed',
+                    },
+                ],
+            }),
+        } as unknown as Response);
+        try {
+            const res = await searchConversationMessages({
+                extensionUUID: 'ext-1',
+                query: '100%',
+                remoteNumber: '12065551212',
+            });
+            expect(fetchSpy).toHaveBeenCalledWith(
+                '/app/webtexting/searchmessages.php?extension_uuid=ext-1&query=100%25&number=12065551212',
+                { signal: undefined },
+            );
+            expect(res.count).toBe(1);
+            expect(res.messages[0].body).toBe('100% confirmed');
+
+            // 1-character queries short-circuit without calling fetch
+            const shortRes = await searchConversationMessages({
+                extensionUUID: 'ext-1',
+                query: 'a',
+                remoteNumber: '12065551212',
+            });
+            expect(shortRes.count).toBe(0);
+            expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+            // HTML login-page response surfaces a friendly session-expired error
+            fetchSpy.mockResolvedValueOnce({
+                ok: true,
+                status: 200,
+                headers: new Headers({ 'content-type': 'text/html; charset=utf-8' }),
+                json: async () => { throw new SyntaxError('Unexpected token <'); },
+            } as unknown as Response);
+            await expect(
+                searchConversationMessages({
+                    extensionUUID: 'ext-1',
+                    query: 'invoice',
+                    remoteNumber: '12065551212',
+                }),
+            ).rejects.toThrow('Session expired');
+        } finally {
+            fetchSpy.mockRestore();
+        }
+
+        const searchPhp = readFileSync(resolve(repoRoot, 'searchmessages.php'), 'utf8');
+        const convoSrc = readFileSync(resolve(repoRoot, 'frontend/components/conversation/Conversation.vue'), 'utf8');
+        const msgSrc = readFileSync(resolve(repoRoot, 'frontend/components/message/Message.vue'), 'utf8');
+        expect(searchPhp).toContain("ESCAPE '!'");
+        expect(searchPhp).toContain('session_write_close()');
+        expect(searchPhp).toContain('JSON_INVALID_UTF8_SUBSTITUTE');
+        expect(searchPhp).toContain("message NOT LIKE '%<file-info%'");
+        expect(searchPhp).toContain('MessageSearchHelper::filterRows');
+        expect(convoSrc).toContain('conversation-search-panel');
+        expect(convoSrc).toContain('buildHighlightSegments');
+        expect(convoSrc).toContain('BackfillMessages');
+        expect(convoSrc).toContain('Group search covers all received messages and currently loaded sent messages.');
+        expect(convoSrc).not.toContain('v-html');
+        expect(msgSrc).toContain(':data-message-id="message.id"');
+    });
+
+    test('#14 Admin page merges SMS enable + inbound webhook registration with conflict guard and honest status evaluation', () => {
+        const adminPhp = readFileSync(resolve(repoRoot, 'admin.php'), 'utf8');
+        const anPhp = readFileSync(resolve(repoRoot, 'src/AccelerateNetworks.php'), 'utf8');
+        expect(adminPhp).toContain('webtexting_register_and_report_routing');
+        expect(adminPhp).toContain('webtexting_admin_banner');
+        expect(adminPhp).toContain('is already assigned to extension');
+        expect(adminPhp).toContain('Enable & Register SMS');
+        expect(adminPhp).toContain('Update & Register SMS');
+        expect(adminPhp).toContain('Re-register / Check Status');
+        expect(adminPhp).toContain('htmlspecialchars');
+        expect(anPhp).toContain('RegisterInboundRoutingWithStatus');
+        expect(anPhp).toContain('EvaluateInboundRoutingStatus');
+        expect(anPhp).toContain('pending provisioning');
+        expect(anPhp).toContain('acceleratenetworks_inbound_token) is not configured');
     });
 });

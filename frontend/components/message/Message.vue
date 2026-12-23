@@ -97,7 +97,7 @@ export default {
 </script>
 
 <template>
-    <div class="message-wrapper">
+    <div class="message-wrapper" :data-message-id="message.id">
         <div class="author" :class="this.message.direction">{{ this.lastSender == this.message.from ? "" :
             this.message.from }}</div>
         <div class="message" :class="this.message.direction">
