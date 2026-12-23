@@ -2,19 +2,8 @@
 require_once "root.php";
 require_once "resources/require.php";
 require_once __DIR__ . "/../vendor/autoload.php";
-//put db call to grab all the credentials we need for DO, S3, and callpipe.
-$sql = "SELECT default_setting_subcategory, default_setting_value FROM v_default_settings  WHERE default_setting_subcategory='auth_secret' OR default_setting_subcategory='auth_email' OR default_setting_subcategory='mms_bucket' OR default_setting_subcategory='mms_bucket_endpoint' OR default_setting_subcategory='aws_access_key_id' OR default_setting_subcategory='aws_secret_key' OR default_setting_subcategory='acceleratenetworks_inbound_token'
-ORDER BY default_setting_subcategory DESC";
-$db = new database;
-$creds = $db->select($sql, 'all');
-if ($creds) {
-    $z = 0;
-    foreach ($creds as $cred) {
-        $creds[$z] = $cred['default_setting_value'];
-        $_SESSION['webtexting'][$cred['default_setting_subcategory']]['text'] = $creds[$z];
-        $z++;
-    }
-}
+// credentials come from WebtextingSecrets (memory only); they are no longer copied into the session
+require_once __DIR__ . "/../src/WebtextingSecrets.php";
 function incoming()
 {
     header("Content-Type: application/json");
@@ -34,7 +23,10 @@ function incoming()
     // * AdditionalRecipients
     // * MediaURLs
 
-    if ($body->{'ClientSecret'} != $_SESSION['webtexting']['acceleratenetworks_inbound_token']['text']) {
+    // strict comparison: the loose != accepted a JSON true as the secret
+    $expected = WebtextingSecrets::get('acceleratenetworks_inbound_token');
+    $given = $body->{'ClientSecret'} ?? null;
+    if ($expected === '' || !is_string($given) || !hash_equals($expected, $given)) {
         http_response_code(401);
         echo json_encode(array("error" => "invalid client_secret"));
         die();
@@ -80,7 +72,7 @@ function _send(array $body)
         "https://sms.callpipe.com/message/send",
         [
             'headers' => [
-                'Authorization' => "Bearer " . $_SESSION['webtexting']['acceleratenetworks_api_key']['text'],
+                'Authorization' => "Bearer " . AccelerateNetworks::AccessToken(),
             ],
             'http_errors' => false,
             'json' => $body,
@@ -92,7 +84,6 @@ function _send(array $body)
         $responseBody['ReasonPhrase'] = $res->getReasonPhrase();
         $responseBody['sourceURL'] = "https://sms.callpipe.com/message/send";
         $responseBody['timestamp'] = date("c");
-        $responseBody['authToken'] = $_SESSION['webtexting']['acceleratenetworks_api_key']['text'];
         return json_encode($responseBody);
     } else {
         error_log("got " . $res->getStatusCode() . " " . $res->getReasonPhrase() . "\n");
@@ -100,7 +91,6 @@ function _send(array $body)
         $responseBody['ReasonPhrase'] = $res->getReasonPhrase();
         $responseBody['sourceURL'] = "https://sms.callpipe.com/message/send";
         $responseBody['timestamp'] = date("c");
-        $responseBody['authToken'] = $_SESSION['webtexting']['acceleratenetworks_api_key']['text'];
         error_log("response body: " . print_r($responseBody, true) . "\n");
         echo (json_encode($responseBody));
         return json_encode($responseBody);

@@ -53,7 +53,7 @@ function _registerForwarding(array $body)
     $res = $client->request(
         'POST', "https://sms.callpipe.com/client/register", [
             'headers' => [
-                'Authorization' => "Bearer ".$_SESSION['webtexting']['acceleratenetworks_api_key']['text'],
+                'Authorization' => "Bearer ".AccelerateNetworks::AccessToken(),
             ],
             'http_errors' => false,
             'json' => $body,
@@ -79,7 +79,7 @@ function _checkValidDestination(array $ownPhone)
     $res = $client->request(
         'GET', "https://sms.callpipe.com/client", [
             'headers' => [
-                'Authorization' => "Bearer ".$_SESSION['webtexting']['acceleratenetworks_api_key']['text'],
+                'Authorization' => "Bearer ".AccelerateNetworks::AccessToken(),
             ],
             'http_errors' => false,
             'query' => ['asDialed' => $args['asDialed'] ],

@@ -5,6 +5,7 @@ require_once "resources/check_auth.php";
 require_once "resources/header.php";
 require_once "resources/paging.php";
 require_once "src/AccelerateNetworks.php";
+require_once "src/WebtextingContacts.php";
 require_once __DIR__ . "/vendor/autoload.php";
 
 foreach ($_SESSION['user']['extension'] as $ext) {
@@ -217,12 +218,12 @@ foreach ($threads as $thread) {
                 $frontendOpts['threadName'] = implode(" ", $name_parts);
                 $display_name = $frontendOpts['threadName'];
                 if (permission_exists('contact_phone_edit')) {
-                    $thread_preview_opts[$z]['contactEditLink'] = "/app/contacts/contact_edit.php?id=" . $contact['contact_uuid'];
-                    $frontendOpts[$z]['contactEditLink'] = "/app/contacts/contact_edit.php?id=" . $contact['contact_uuid'];
+                    $thread_preview_opts[$z]['contactEditLink'] = WebtextingContacts::editLink($contact['contact_uuid']);
+                    $frontendOpts[$z]['contactEditLink'] = WebtextingContacts::editLink($contact['contact_uuid']);
                 }
             } elseif (permission_exists('contact_phone_edit')) {
-                $thread_preview_opts[$z]['contactEditLink'] = "/app/contacts/contact_edit.php?id=" . $contact['contact_uuid'];
-                $frontendOpts[$z]['contactEditLink'] = "/app/contacts/contact_edit.php?id=" . $contact['contact_uuid'];
+                $thread_preview_opts[$z]['contactEditLink'] = WebtextingContacts::editLink($contact['contact_uuid']);
+                $frontendOpts[$z]['contactEditLink'] = WebtextingContacts::editLink($contact['contact_uuid']);
             }
         }
     }
@@ -256,6 +257,10 @@ if ($_SESSION['user']['multiple_wt_extensions']) {
 
 ?>
 <script src="https://cdn.jsdelivr.net/npm/popper.js@1.14.3/dist/umd/popper.min.js"></script>
+<script type="text/javascript">
+// new-contact link for the conversation view; read when the bundle loads, so set it first
+window.webtextingContactAddLink = <?php echo json_encode(WebtextingContacts::editLink()); ?>;
+</script>
 <script src="js/webtexting.umd.js?v=<?php echo filemtime(__DIR__ . '/js/webtexting.umd.js'); ?>"></script>
 <script type="text/javascript">
 window.notification_data = <?php echo json_encode(array("extension_uuid" => $extension['extension_uuid'])); ?>;

@@ -72,17 +72,6 @@ if (!$destination) {
 unset($parameters);
 $from = $destination['phone_number'];
 $domainUUID = $destination['domain_uuid'];
-$sql= "SELECT default_setting_subcategory, default_setting_value FROM v_default_settings  WHERE default_setting_subcategory='auth_secret' OR default_setting_subcategory='auth_email' OR default_setting_subcategory='mms_bucket' OR default_setting_subcategory='mms_bucket_endpoint' OR default_setting_subcategory='aws_access_key_id' OR default_setting_subcategory='aws_secret_key' OR default_setting_subcategory='acceleratenetworks_inbound_token' 
-ORDER BY default_setting_subcategory DESC";
-$db = new database;
-$creds = $db->select($sql, 'all');
-if($creds){
-    $z=0;
-    foreach($creds as $cred){
-        $creds[$z] = $cred['default_setting_value'];
-        $z++;
-    }
-}
 // error_log("sending outbound message from $from ($extension@$domain_name) to $to: $body");
 
 $provider = "accelerate-networks"; // TODO: make this customizable

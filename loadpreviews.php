@@ -3,6 +3,7 @@ require_once __DIR__."/vendor/autoload.php";
 require_once "root.php";
 require_once "resources/require.php";
 require_once "resources/check_auth.php";
+require_once __DIR__ . "/src/WebtextingContacts.php";
 
 header("Content-Type: application/json");
 
@@ -166,7 +167,7 @@ if($conversations){
                         $usedNumbers[$solo['phone_number']] = true;
                         $threadPreviews[$i]['remoteNumber'] = $solo['phone_number'];
                         $threadPreviews[$i]['displayName']= $solo['phone_number'];
-                        $threadPreviews[$i]['contactEditLink'] = "/app/contacts/contact_edit.php?id=".$solo['contact_uuid'];
+                        $threadPreviews[$i]['contactEditLink'] = WebtextingContacts::editLink($solo['contact_uuid']);
                         $threadPreviews[$i]['threadUUID'] = $solo['thread_uuid'];
 
                         $threadPreviews[$i]['link'] = "thread.php?extension_uuid=".$extension['extension_uuid']."&number=".$solo['phone_number'];
@@ -225,7 +226,7 @@ if($conversations){
                             else{
                                 $threadPreviews[$i]['remoteNumber'] = $result[0]['remote_number'];
                                 $threadPreviews[$i]['displayName']= $result[0]['remote_number'];
-                                $threadPreviews[$i]['contactEditLink'] = "/app/contacts/contact_edit.php";
+                                $threadPreviews[$i]['contactEditLink'] = WebtextingContacts::editLink();
                                 $threadPreviews[$i]['threadUUID'] = $result[0]['thread_uuid'];
                                 $threadPreviews[$i]['link'] = "thread.php?extension_uuid=".$extension['extension_uuid']."&number=".$result[0]['remote_number'];
                                 $threadPreviews[$i]['ownNumber'] = $ownNumber;
