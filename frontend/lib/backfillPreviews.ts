@@ -2,6 +2,7 @@ import { emitter, addPreview, QUERY_LIMIT } from './global';
 import { normalizeSearchQuery } from './phoneSearch';
 
 let fetching = false;
+let currentFetchPromise: Promise<void> | null = null;
 let latestSearchRequestId = 0;
 
 type ThreadPreviewResponse = {
@@ -58,40 +59,49 @@ export async function searchPreviews(queryString: string, extensionUUID: string)
 // INPUTS: extensionUUID = string representation of the user's extension we want to build previews for
 //        (optional) older_than = string representation of a timestamp that we want to check if previews are older than (used for loading older previews)
 // OUTPUT: None (buildPreviews calls addPreviews which constructs the previews map for global state)
-export async function loadPreviews(extensionUUID: string, older_than?: string) {
+export async function loadPreviews(extensionUUID: string, older_than?: string, forceRefresh = false) {
     console.log("[backfillPreviews.loadPreviews] Loading more previews...", extensionUUID, older_than);
     if (fetching) {
-        return;
+        if (!forceRefresh) {
+            return;
+        }
+        if (currentFetchPromise) {
+            await currentFetchPromise;
+        }
     }
     fetching = true;
-    emitter.emit("previews-loading");
-    let temp: ThreadPreviewResponse[] = [];
-    let responseOk = false;
-    try {
-        const paramsObj: Record<string, string> = { extension_uuid: extensionUUID };
-        if (older_than) {
-            paramsObj.older_than = older_than;
-        }
-        const params = new URLSearchParams(paramsObj);
-        const response = await fetch('/app/webtexting/loadpreviews.php?' + params.toString());
-        if (response.ok) {
-            const parsed = await response.json();
-            if (Array.isArray(parsed)) {
-                temp = parsed;
-                responseOk = true;
+    const run = (async () => {
+        emitter.emit("previews-loading");
+        let temp: ThreadPreviewResponse[] = [];
+        let responseOk = false;
+        try {
+            const paramsObj: Record<string, string> = { extension_uuid: extensionUUID };
+            if (older_than) {
+                paramsObj.older_than = older_than;
             }
+            const params = new URLSearchParams(paramsObj);
+            const response = await fetch('/app/webtexting/loadpreviews.php?' + params.toString());
+            if (response.ok) {
+                const parsed = await response.json();
+                if (Array.isArray(parsed)) {
+                    temp = parsed;
+                    responseOk = true;
+                }
+            }
+        } catch (e) {
+            console.log('[backfillPreviews.loadPreviews] Load preview error:', e);
+        } finally {
+            emitter.emit('backfill-preview-complete', temp);
+            fetching = false;
+            currentFetchPromise = null;
+            if (responseOk && temp.length < QUERY_LIMIT) {
+                emitter.emit("no-more-previews");
+            }
+            buildPreviews(temp);
         }
-    } catch (e) {
-        console.log('[backfillPreviews.loadPreviews] Load preview error:', e);
-    } finally {
-        emitter.emit('backfill-preview-complete', temp);
-        fetching = false;
-        if (responseOk && temp.length < QUERY_LIMIT) {
-            emitter.emit("no-more-previews");
-        }
-        buildPreviews(temp);
-    }
-
+    })();
+    currentFetchPromise = run;
+    await run;
 }
 
 // Calls addPreview for each object in a supplied previews array

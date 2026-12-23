@@ -22,6 +22,7 @@ jobs:
                    outbound-hook.php notifications.php messages.php \
                    check-forwarding.php register-forwarding.php admin.php \
                    loadpreviews.php searchpreviews.php threadlist.php thread.php \
+                   create-group.php get_groups.php \
                    upload-hook.php upload.php; do
             php -l "$f"
           done

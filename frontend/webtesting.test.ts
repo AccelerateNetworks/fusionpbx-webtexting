@@ -8,6 +8,8 @@ import {
     normalizeSearchQuery,
     previewMatchesFilter,
     normalizeOutboundNumber,
+    normalizeGroupRecipient,
+    collectUniqueGroupRecipients,
 } from './lib/phoneSearch';
 import {
     parseUtcTimestamp,
@@ -27,7 +29,8 @@ import {
 import { buildPreviews, loadPreviews, searchPreviews } from './lib/backfillPreviews';
 import { insertMessageInHistory } from './lib/backfill';
 import { backfillFromTimestamp } from './lib/backfillFromTimestamp';
-import { emitter, state } from './lib/global';
+import { addMessage, emitter, state } from './lib/global';
+import { CPIM } from './lib/CPIM';
 
 class MockStorage implements StorageLike {
     private data = new Map<string, string>();
@@ -551,18 +554,87 @@ describe('#80, #71, #85 Template & asset regression guards', () => {
         expect(convoSrc).toContain('#phone_number=');
     });
 
-    test('#73 All contact lookup queries respect v_contact_phones.phone_country_code', () => {
+    test('#73 All contact lookup queries respect phone_country_code with empty-digit and NANP guards', () => {
         for (const rel of ['loadpreviews.php', 'searchpreviews.php', 'threadlist.php', 'src/Messages.php']) {
             const phpSrc = readFileSync(resolve(repoRoot, rel), 'utf8');
             expect(phpSrc, `${rel} should concatenate phone_country_code`).toContain("COALESCE(v_contact_phones.phone_country_code::text, '')");
+            expect(phpSrc, `${rel} should guard non-empty digits`).toContain("<> ''");
+            expect(phpSrc, `${rel} should restrict last-10 fallback to NANP/empty country code`).toContain("IN ('', '1')");
         }
     });
 
-    test('#64 SendBox supports attachments on New-Message and global.ts previews new MMS threads cleanly', () => {
+    test('#64 SendBox supports attachments on New-Message, verifies upload HTTP status, and previews MMS cleanly', () => {
         const sendBoxSrc = readFileSync(resolve(repoRoot, 'frontend/components/SendBox/SendBox.vue'), 'utf8');
         const globalSrc = readFileSync(resolve(repoRoot, 'frontend/lib/global.ts'), 'utf8');
         expect(sendBoxSrc).toContain("location === 'Conversation' || location === 'New-Message'");
-        expect(sendBoxSrc).toContain('Send any pending MMS attachments when starting a new conversation (#64)');
+        expect(sendBoxSrc).toContain('Wait for all pending MMS uploads BEFORE creating a group');
+        expect(sendBoxSrc).toContain('if (!putResp.ok)');
+        expect(sendBoxSrc).toContain('if (!initResp.ok)');
         expect(globalSrc).toContain("message.contentType === 'message/cpim' ? 'New MMS Message'");
+    });
+
+    test('#97 Group creation hardening: no ghost 1:1 preview, pending-input block, in-flight guard, and atomic PHP persistence', () => {
+        expect(normalizeGroupRecipient('(206) 555-1212')).toBe('12065551212');
+        expect(normalizeGroupRecipient('+1 425-555-0199')).toBe('14255550199');
+        expect(normalizeGroupRecipient('741741')).toBeNull();
+        expect(
+            collectUniqueGroupRecipients(
+                ['(206) 555-1212', '12065551212', '14255550199', '12065550100', 'bad'],
+                '12065550100',
+            ),
+        ).toEqual(['12065551212', '14255550199']);
+
+        // Behavioral check (Fable MF2): sending first message of a brand-new group must NOT create
+        // a ghost 1:1 sidebar preview keyed on ownNumber with a &number= link.
+        const groupId = '11111111-2222-3333-4444-555555555555';
+        const cpim = new CPIM('https://files.example.com/msg.txt', 'text/plain');
+        cpim.headers['Group-UUID'] = groupId;
+        state.previews.clear();
+        delete state.conversations[groupId];
+        addMessage(groupId, {
+            direction: 'outgoing',
+            contentType: 'message/cpim',
+            timestamp: moment.utc(),
+            from: '12065550100',
+            to: '12065550100',
+            extensionUUID: 'ext-1',
+            cpim,
+            body: '<file-transfer-info/>',
+        });
+        expect(state.conversations[groupId]).toHaveLength(1);
+        expect(state.previews.has('12065550100')).toBe(false);
+        expect(state.previews.size).toBe(0);
+
+        // Behavioral check: 1:1 outgoing new conversation still creates a temp preview
+        state.previews.clear();
+        delete state.conversations['14255550199'];
+        addMessage('14255550199', {
+            direction: 'outgoing',
+            contentType: 'text/plain',
+            timestamp: moment.utc(),
+            from: '12065550100',
+            to: '14255550199',
+            extensionUUID: 'ext-1',
+            body: 'Hello 1:1',
+        });
+        expect(state.previews.get('14255550199')?.link).toContain('&number=14255550199');
+
+        const newMsgSrc = readFileSync(resolve(repoRoot, 'frontend/components/NewMessage.vue'), 'utf8');
+        const sendBoxSrc = readFileSync(resolve(repoRoot, 'frontend/components/SendBox/SendBox.vue'), 'utf8');
+        const mainSrc = readFileSync(resolve(repoRoot, 'frontend/main.ts'), 'utf8');
+        const createGroupPhp = readFileSync(resolve(repoRoot, 'create-group.php'), 'utf8');
+        const getGroupsPhp = readFileSync(resolve(repoRoot, 'get_groups.php'), 'utf8');
+
+        expect(newMsgSrc).toContain('hasPendingRecipientInput');
+        expect(sendBoxSrc).toContain('isSendingNewMessage');
+        expect(sendBoxSrc).toContain('if (this.hasPendingRecipientInput)');
+        expect(mainSrc).toContain('await loadPreviews(opts.extensionUUID, undefined, true)');
+        expect(createGroupPhp).toContain('Canonical::wire');
+        expect(createGroupPhp).toContain('sort($allMembers)');
+        expect(createGroupPhp).toContain('pg_advisory_xact_lock');
+        expect(createGroupPhp).toContain('mb_substr');
+        expect(createGroupPhp).toContain('http_response_code(500)');
+        expect(createGroupPhp).toContain('ROLLBACK');
+        expect(getGroupsPhp).not.toContain('e56b3909-6107-40c0-ac16-0ce0722aebce');
     });
 });

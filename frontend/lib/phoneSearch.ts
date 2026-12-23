@@ -137,3 +137,36 @@ export function normalizeOutboundNumber(raw: string | number | null | undefined)
 
     return null;
 }
+
+/**
+ * Normalizes a candidate group MMS recipient. Unlike 1:1 SMS, carrier group MMS
+ * requires valid 10/11-digit NANP numbers (5/6-digit short codes cannot join groups).
+ */
+export function normalizeGroupRecipient(raw: string | number | null | undefined): string | null {
+    const normalized = normalizeOutboundNumber(raw);
+    if (!normalized || normalized.length !== 11) {
+        return null;
+    }
+    return normalized;
+}
+
+/**
+ * Deduplicates and normalizes a list of group recipients, optionally excluding the user's own number.
+ */
+export function collectUniqueGroupRecipients(
+    entries: Array<string>,
+    ownNumber?: string | null,
+): string[] {
+    const ownCanon = ownNumber ? normalizeOutboundNumber(ownNumber) : null;
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const entry of entries) {
+        const canon = normalizeGroupRecipient(entry);
+        if (!canon || canon === ownCanon || seen.has(canon)) {
+            continue;
+        }
+        seen.add(canon);
+        out.push(canon);
+    }
+    return out;
+}

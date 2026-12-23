@@ -20,17 +20,14 @@ if (!$extension) {
 
 $database = new database;
 
-$sql = "select group_uuid,members,name from webtexting_groups where extension_uuid='e56b3909-6107-40c0-ac16-0ce0722aebce' AND domain_uuid=:domain_uuid AND extension_uuid = :extension_uuid;";
+$sql = "SELECT group_uuid, members, name FROM webtexting_groups WHERE domain_uuid = :domain_uuid AND extension_uuid = :extension_uuid;";
 $parameters['domain_uuid'] = $domain_uuid;
-$parameters['extension_uuid'] = $_GET['extension_uuid'];
+$parameters['extension_uuid'] = $extension['extension_uuid'];
 $groups = $database->select($sql, $parameters, 'all');
-if ($groups) {
-    //message::add("template deleted.");
-} else {
-    http_response_code(400);
-    message::add("error finding groups.", 'negative');
+if (!is_array($groups)) {
+    $groups = [];
 }
-echo (json_encode($groups));
+echo json_encode($groups);
 return json_encode($groups);
 //       unset($parameters);
 //         //do an edit template

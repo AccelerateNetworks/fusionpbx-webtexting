@@ -5,6 +5,7 @@ import { calculateCPIMThreadID, RunSIPConnection } from "./lib/SIP";
 import WebTextingContainer from "./components/WebTextingContainer/WebTextingContainer.vue";
 import { BackfillMessages } from "./lib/backfill";
 import { backfillFromTimestamp } from "./lib/backfillFromTimestamp";
+import { loadPreviews } from "./lib/backfillPreviews";
 import { emitter, MessageData, addMessage, state } from "./lib/global";
 import { sendMessage } from "./lib/sendMessage";
 import {
@@ -184,16 +185,23 @@ export const initializeWebTextingContainer =
         sendMessageQuery.delivered = true;
         sendMessageResponse.delivered = true;
         //add message to state
+        let sentGroupUUID: string | undefined;
         if (message.cpim && (message.cpim.headers['Group-UUID'] || message.cpim.headers['group-uuid'])) {
           const cpimThreadID = calculateCPIMThreadID(message.cpim, message.direction, message.to, message.from);
+          sentGroupUUID = message.cpim.headers['Group-UUID'] || message.cpim.headers['group-uuid'];
           addMessage(cpimThreadID, sendMessageQuery);
         }
         else {
           addMessage(message.to, sendMessageQuery);
         }
         emitter.emit('message-success', sendMessageQuery);
-        if (router.currentRoute.value.path === '/createthread.php' && sendMessageQuery.to) {
-          router.push(`/thread.php?extension_uuid=${opts.extensionUUID}&number=${encodeURIComponent(sendMessageQuery.to)}`);
+        if (router.currentRoute.value.path === '/createthread.php') {
+          if (sentGroupUUID) {
+            await loadPreviews(opts.extensionUUID, undefined, true);
+            router.push(`/thread.php?extension_uuid=${opts.extensionUUID}&group=${encodeURIComponent(sentGroupUUID)}`);
+          } else if (sendMessageQuery.to) {
+            router.push(`/thread.php?extension_uuid=${opts.extensionUUID}&number=${encodeURIComponent(sendMessageQuery.to)}`);
+          }
         }
       }
       else {

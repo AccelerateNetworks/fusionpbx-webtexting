@@ -60,10 +60,14 @@ AND webtexting_threads.domain_uuid = v_contacts.domain_uuid
 AND v_contact_phones.contact_uuid = v_contacts.contact_uuid
 AND (
     webtexting_threads.remote_number = v_contact_phones.phone_number
-    OR regexp_replace(COALESCE(v_contact_phones.phone_country_code::text, '') || v_contact_phones.phone_number, '\D', '', 'g')
-        = regexp_replace(webtexting_threads.remote_number, '\D', '', 'g')
     OR (
-        length(regexp_replace(webtexting_threads.remote_number, '\D', '', 'g')) >= 10
+        regexp_replace(webtexting_threads.remote_number, '\D', '', 'g') <> ''
+        AND regexp_replace(COALESCE(v_contact_phones.phone_country_code::text, '') || v_contact_phones.phone_number, '\D', '', 'g')
+            = regexp_replace(webtexting_threads.remote_number, '\D', '', 'g')
+    )
+    OR (
+        COALESCE(regexp_replace(v_contact_phones.phone_country_code::text, '\D', '', 'g'), '') IN ('', '1')
+        AND length(regexp_replace(webtexting_threads.remote_number, '\D', '', 'g')) >= 10
         AND length(regexp_replace(v_contact_phones.phone_number, '\D', '', 'g')) >= 10
         AND right(regexp_replace(v_contact_phones.phone_number, '\D', '', 'g'), 10)
             = right(regexp_replace(webtexting_threads.remote_number, '\D', '', 'g'), 10)

@@ -161,8 +161,12 @@ function addThread(key: string, message?: MessageData) {
         //console.log(`[Global.addThread] Adding conversation with message ${message}`)
 
         //this is where we add a ThreadPreview for a new outgoing message
-        //TODO: refactor to allow MMS messages on new message
-        if (message.direction === 'outgoing' && message.extensionUUID) {
+        const cpimGroupUUID = message.cpim?.headers?.['Group-UUID'] || message.cpim?.headers?.['group-uuid'];
+        if (cpimGroupUUID) {
+            // Group threads are keyed by group_uuid and loaded via loadPreviews();
+            // never create a ghost 1:1 preview keyed on message.to with a &number= link (#97).
+        }
+        else if (message.direction === 'outgoing' && message.extensionUUID) {
             const newConversationLink: string = `thread.php?extension_uuid=${message.extensionUUID}&number=${message.to}`;
             const newOutgoingPreview: ThreadPreviewConstructorArgs = {
                 displayName: message.to,

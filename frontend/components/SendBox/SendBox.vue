@@ -49,6 +49,7 @@ export default {
     pendingAttachments: PendingAttachment[];
     state: GlobalState;
     templates: Array<Object>;
+    isSendingNewMessage: boolean;
     _windowClickHandler: ((event: MouseEvent) => void) | null;
     _handlers: Record<string, any>;
     _switchingConversation: boolean;
@@ -58,6 +59,7 @@ export default {
       pendingAttachments: [],
       state: state,
       templates: [],
+      isSendingNewMessage: false,
       _windowClickHandler: null,
       _handlers: {},
       _switchingConversation: false,
@@ -111,6 +113,18 @@ export default {
     },
     extensionUUID: {
       type: String,
+    },
+    groupRecipients: {
+      type: Array as () => string[],
+      default: () => [],
+    },
+    groupName: {
+      type: String,
+      default: "",
+    },
+    hasPendingRecipientInput: {
+      type: Boolean,
+      default: false,
     },
   },
   methods: {
@@ -224,33 +238,100 @@ export default {
     },
      
     async sendNewMessage() {
-      const normalizedTo = this.groupUUID ? null : normalizeOutboundNumber(this.remoteNumber);
-      if (normalizedTo || this.groupUUID) {
-        const textToSend = this.enteredText.trim();
-        if (
-          textToSend.length == 0 &&
-          this.pendingAttachments.length == 0
-        ) {
-          this.$refs.textbox.focus();
-          return;
-        }
+      if (this.isSendingNewMessage) {
+        return;
+      }
+      if (this.hasPendingRecipientInput) {
+        alert("You have an unadded number in the recipient field. Click Add to include it in the group or clear the field before sending.");
+        return;
+      }
+      const textToSend = this.enteredText.trim();
+      if (textToSend.length == 0 && this.pendingAttachments.length == 0) {
+        this.$refs.textbox.focus();
+        return;
+      }
 
-        // Send any pending MMS attachments when starting a new conversation (#64)
-        while (this.pendingAttachments.length > 0) {
-          const attachment = this.pendingAttachments.shift();
+      const wantsGroup = !this.groupUUID && Array.isArray(this.groupRecipients) && this.groupRecipients.length >= 2;
+      const preValidatedTo = (this.groupUUID || wantsGroup) ? null : normalizeOutboundNumber(this.remoteNumber);
+      if (!this.groupUUID && !wantsGroup && !preValidatedTo) {
+        let errorString =
+          "Outbound number is invalid. Enter a 10/11-digit US/Canada number or a 5–6 digit short code.\n";
+        if (this.remoteNumber) {
+          errorString += `Outbound Number: ${this.remoteNumber}`;
+        } else {
+          errorString += `GroupUUID: ${this.groupUUID}`;
+        }
+        alert(errorString);
+        return;
+      }
+
+      this.isSendingNewMessage = true;
+      try {
+        // Wait for all pending MMS uploads BEFORE creating a group so a failed upload
+        // never leaves an empty group thread bumped to the top of the sidebar (#64 / #97).
+        const readyAttachments: PendingAttachment[] = [];
+        for (const attachment of this.pendingAttachments) {
           await attachment.upload;
           if (!attachment.uploadedURL) {
-            alert("Attachment upload failed. Please try again.");
-            continue;
+            alert("Attachment upload failed. Please remove or re-attach the file and try again.");
+            return;
           }
+          readyAttachments.push(attachment);
+        }
 
+        // Group conversation creation flow (#97): 2+ distinct remote recipients
+        let resolvedGroupUUID: string | undefined = this.groupUUID || undefined;
+        if (wantsGroup) {
+          const extUUID = this.effectiveExtensionUUID;
+          if (!extUUID) {
+            alert("No extension detected. Reload the page.");
+            return;
+          }
+          try {
+            const resp = await fetch("/app/webtexting/create-group.php", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                extension_uuid: extUUID,
+                members: this.groupRecipients,
+                name: this.groupName || "",
+              }),
+            });
+            const data = await resp.json();
+            if (!resp.ok || !data || !data.group_uuid) {
+              alert(data?.error || "Failed to create group conversation.");
+              return;
+            }
+            resolvedGroupUUID = data.group_uuid;
+          } catch (err) {
+            console.log("[Sendbox.sendNewMessage] Failed to create group:", err);
+            alert("Failed to create group conversation. Please try again.");
+            return;
+          }
+        }
+
+        // Upload group text before emitting so a failed text upload aborts cleanly
+        let uploadedTextUrl: string | undefined;
+        if (textToSend.length > 0 && resolvedGroupUUID) {
+          try {
+            uploadedTextUrl = await uploadText(textToSend);
+          } catch (err) {
+            console.log("[Sendbox.sendNewMessage] Failed to upload group text:", err);
+            alert("Failed to prepare group message. Please try again.");
+            return;
+          }
+        }
+
+        // Commit: clear pendingAttachments and enteredText before emitting
+        this.pendingAttachments = [];
+        for (const attachment of readyAttachments) {
           const cpim = new CPIM(attachment.uploadedURL, attachment.file.type);
-          if (this.groupUUID) {
-            cpim.headers["Group-UUID"] = this.groupUUID;
+          if (resolvedGroupUUID) {
+            cpim.headers["Group-UUID"] = resolvedGroupUUID;
           }
           cpim.previewURL = attachment.previewURL;
 
-          const attachmentMsg = this.getMessageData(normalizedTo || undefined);
+          const attachmentMsg = this.getMessageData(preValidatedTo || undefined);
           attachmentMsg.cpim = cpim;
           attachmentMsg.contentType = "message/cpim";
           attachmentMsg.body = cpim.serialize();
@@ -261,12 +342,11 @@ export default {
         }
 
         if (textToSend.length > 0) {
-          let message = this.getMessageData(normalizedTo || undefined);
-          if (this.groupUUID) {
-            const url = await uploadText(textToSend);
-            const cpim = new CPIM(url, "text/plain");
+          let message = this.getMessageData(preValidatedTo || undefined);
+          if (resolvedGroupUUID && uploadedTextUrl) {
+            const cpim = new CPIM(uploadedTextUrl, "text/plain");
             cpim.bodyText = textToSend;
-            cpim.headers["Group-UUID"] = this.groupUUID;   
+            cpim.headers["Group-UUID"] = resolvedGroupUUID;
             message.contentType = "message/cpim";
             message.cpim = cpim;
             message.body = cpim.serialize();
@@ -278,18 +358,11 @@ export default {
             message.extensionUUID = this.extensionUUID;
           }
           console.log('emitting message', message);
-          emitter.emit("outbound-message", message);
           this.enteredText = "";
+          emitter.emit("outbound-message", message);
         }
-      } else {
-        let errorString =
-          "Outbound number is invalid. Enter a 10/11-digit US/Canada number or a 5–6 digit short code.\n";
-        if (this.remoteNumber) {
-          errorString += `Outbound Number: ${this.remoteNumber}`;
-        } else {
-          errorString += `GroupUUID: ${this.groupUUID}`;
-        }
-        alert(errorString);
+      } finally {
+        this.isSendingNewMessage = false;
       }
     },
     onAttach(e: Event) {
@@ -326,25 +399,40 @@ export default {
       this.pendingAttachments.splice(position, 1);
     },
     async uploadAttachment(attachment: PendingAttachment): Promise<void> {
-      if (this.verifyValidLocation()) {
-        const uploadTarget = await fetch("upload.php", {
+      if (!this.verifyValidLocation()) {
+        return;
+      }
+      try {
+        const initResp = await fetch("upload.php", {
           method: "POST",
           body: JSON.stringify({ filename: attachment.file.name }),
-        }).then((r) => r.json());
+        });
+        if (!initResp.ok) {
+          console.log("[Sendbox.uploadAttachment] upload.php failed:", initResp.status);
+          attachment.uploadedURL = "";
+          return;
+        }
+        const uploadTarget = await initResp.json();
+        if (!uploadTarget?.upload_url || !uploadTarget?.download_url) {
+          attachment.uploadedURL = "";
+          return;
+        }
 
-        attachment.uploadedURL = uploadTarget.download_url;
-
-        //console.log("[Sendbox.uploadAttachment] Uploading ", uploadTarget);
-        const resp = await fetch(uploadTarget.upload_url, {
+        const putResp = await fetch(uploadTarget.upload_url, {
           method: "PUT",
           body: await attachment.file.arrayBuffer(),
         });
+        if (!putResp.ok) {
+          console.log("[Sendbox.uploadAttachment] PUT upload failed:", putResp.status);
+          attachment.uploadedURL = "";
+          return;
+        }
 
+        attachment.uploadedURL = uploadTarget.download_url;
         attachment.progress = 100;
-
-        //console.log("[Sendbox] uploaded: ", resp);
-      } else {
-        //alert('Attachments not supported for new conversations at this time.')
+      } catch (err) {
+        console.log("[Sendbox.uploadAttachment] Upload error:", err);
+        attachment.uploadedURL = "";
       }
     },
     verifyValidLocation() {
@@ -539,7 +627,7 @@ export default {
         />
         <button
           class="btn btn-send"
-          :disabled="(pendingAttachments.length == 0 && enteredText.trim().length == 0)"    
+          :disabled="(pendingAttachments.length == 0 && enteredText.trim().length == 0) || isSendingNewMessage || hasPendingRecipientInput"
           v-on:click="send"
         >
           <span class="fas fa-paper-plane fa-fw"></span>

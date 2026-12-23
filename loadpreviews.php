@@ -97,7 +97,7 @@ if($conversations){
                                 $threadPreviews[$i]['groupMembers'][$member_index] = 'Me';
                             }
                             else{
-                                $sql = "SELECT v_contacts.contact_uuid, v_contacts.contact_organization, v_contacts.contact_name_given, v_contacts.contact_name_middle, v_contacts.contact_name_family, v_contacts.contact_nickname, v_contacts.contact_title, v_contacts.contact_role FROM v_contact_phones, v_contacts WHERE v_contact_phones.domain_uuid = :domain_uuid AND v_contacts.contact_uuid = v_contact_phones.contact_uuid AND (v_contact_phones.phone_number = :number OR regexp_replace(COALESCE(v_contact_phones.phone_country_code::text, '') || v_contact_phones.phone_number, '\D', '', 'g') = regexp_replace(:number, '\D', '', 'g') OR (length(regexp_replace(:number, '\D', '', 'g')) >= 10 AND length(regexp_replace(v_contact_phones.phone_number, '\D', '', 'g')) >= 10 AND right(regexp_replace(v_contact_phones.phone_number, '\D', '', 'g'), 10) = right(regexp_replace(:number, '\D', '', 'g'), 10))) LIMIT 1;";
+                                $sql = "SELECT v_contacts.contact_uuid, v_contacts.contact_organization, v_contacts.contact_name_given, v_contacts.contact_name_middle, v_contacts.contact_name_family, v_contacts.contact_nickname, v_contacts.contact_title, v_contacts.contact_role FROM v_contact_phones, v_contacts WHERE v_contact_phones.domain_uuid = :domain_uuid AND v_contacts.contact_uuid = v_contact_phones.contact_uuid AND (v_contact_phones.phone_number = :number OR (regexp_replace(:number, '\D', '', 'g') <> '' AND regexp_replace(COALESCE(v_contact_phones.phone_country_code::text, '') || v_contact_phones.phone_number, '\D', '', 'g') = regexp_replace(:number, '\D', '', 'g')) OR (COALESCE(regexp_replace(v_contact_phones.phone_country_code::text, '\D', '', 'g'), '') IN ('', '1') AND length(regexp_replace(:number, '\D', '', 'g')) >= 10 AND length(regexp_replace(v_contact_phones.phone_number, '\D', '', 'g')) >= 10 AND right(regexp_replace(v_contact_phones.phone_number, '\D', '', 'g'), 10) = right(regexp_replace(:number, '\D', '', 'g'), 10))) ORDER BY (v_contact_phones.phone_number = :number) DESC, (regexp_replace(COALESCE(v_contact_phones.phone_country_code::text, '') || v_contact_phones.phone_number, '\D', '', 'g') = regexp_replace(:number, '\D', '', 'g')) DESC LIMIT 1;";
                                 $parameters['number'] = $member;
                                 $parameters['domain_uuid'] = $domain_uuid;
                                 $contact = $database->select($sql, $parameters, 'row');
@@ -158,15 +158,23 @@ if($conversations){
                         AND webtexting_threads.local_number = :own_number
                         AND (
                             v_contact_phones.phone_number = webtexting_threads.remote_number
-                            OR regexp_replace(COALESCE(v_contact_phones.phone_country_code::text, '') || v_contact_phones.phone_number, '\D', '', 'g')
-                                = regexp_replace(webtexting_threads.remote_number, '\D', '', 'g')
                             OR (
-                                length(regexp_replace(webtexting_threads.remote_number, '\D', '', 'g')) >= 10
+                                regexp_replace(webtexting_threads.remote_number, '\D', '', 'g') <> ''
+                                AND regexp_replace(COALESCE(v_contact_phones.phone_country_code::text, '') || v_contact_phones.phone_number, '\D', '', 'g')
+                                    = regexp_replace(webtexting_threads.remote_number, '\D', '', 'g')
+                            )
+                            OR (
+                                COALESCE(regexp_replace(v_contact_phones.phone_country_code::text, '\D', '', 'g'), '') IN ('', '1')
+                                AND length(regexp_replace(webtexting_threads.remote_number, '\D', '', 'g')) >= 10
                                 AND length(regexp_replace(v_contact_phones.phone_number, '\D', '', 'g')) >= 10
                                 AND right(regexp_replace(v_contact_phones.phone_number, '\D', '', 'g'), 10)
                                     = right(regexp_replace(webtexting_threads.remote_number, '\D', '', 'g'), 10)
                             )
-                        );";
+                        )
+                        ORDER BY (v_contact_phones.phone_number = webtexting_threads.remote_number) DESC,
+                                 (regexp_replace(COALESCE(v_contact_phones.phone_country_code::text, '') || v_contact_phones.phone_number, '\D', '', 'g')
+                                    = regexp_replace(webtexting_threads.remote_number, '\D', '', 'g')) DESC
+                        LIMIT 1;";
                 $parameters['domain_uuid'] = $domain_uuid;
                 $parameters['phone_number'] = $conversation['remote_number'];
                 $parameters['own_number'] = $ownNumber;
