@@ -4,6 +4,7 @@ require_once "root.php";
 require_once "resources/require.php";
 require_once "resources/check_auth.php";
 require_once __DIR__ . "/src/WebtextingContacts.php";
+require_once __DIR__ . "/src/ThreadLifecycleHelper.php";
 
 header("Content-Type: application/json");
 
@@ -38,8 +39,10 @@ if (!$ownNumber) {
 }
 //this is for Limiting the list of threads on initial load
 $QUERY_LIMIT = 20;
+$view = ThreadLifecycleHelper::normalizeView($_GET['view'] ?? null);
+$visibilityWhere = ThreadLifecycleHelper::buildVisibilityWhereSql($view, 'webtexting_threads');
 
-$sql = 'SELECT * FROM webtexting_threads WHERE domain_uuid = :domain_uuid AND local_number = :local_number ';
+$sql = 'SELECT * FROM webtexting_threads WHERE domain_uuid = :domain_uuid AND local_number = :local_number AND ' . $visibilityWhere . ' ';
 if($_GET['older_than'] ){
     $sql .= 'AND last_message < to_timestamp(:older_than,\'YYYY-MM-DD HH24:MI:SS\')';
 }
@@ -55,9 +58,12 @@ $conversations = $database->select($sql,$parameters, 'all');
 unset($parameters);
 $i = 0;
 $threadPreviews = [];
+$deletedAtByIndex = [];
 if($conversations){
 
     foreach ($conversations as $conversation){
+        $threadArchived = !empty($conversation['archived_at']);
+        $threadDeletedAt = !empty($conversation['deleted_at']) ? $conversation['deleted_at'] : null;
         if($conversation['group_uuid']){
             //make the group preview
                 //check if group has related name
@@ -144,6 +150,8 @@ if($conversations){
                         $threadPreviews[$i]['timestamp'] = $group['last_message'];
                         $threadPreviews[$i]['displayName'] = $display_name;
                         $threadPreviews[$i]['remoteNumber'] = null;
+                        $threadPreviews[$i]['archived'] = $threadArchived;
+                        $deletedAtByIndex[$i] = $threadDeletedAt;
                 }
                 $group= null;
         }
@@ -221,7 +229,9 @@ if($conversations){
                             $contacts[$solo['remote_number']] = $threadPreviews[$i]['displayName'] ;
                         }
                         $threadPreviews[$i]['groupUUID'] = null;
-                        $threadPreviews[$i]['groupMembers'] = null;    
+                        $threadPreviews[$i]['groupMembers'] = null;
+                        $threadPreviews[$i]['archived'] = $threadArchived;
+                        $deletedAtByIndex[$i] = $threadDeletedAt;
                         $solo= null;            
                 }
                 
@@ -250,7 +260,9 @@ if($conversations){
                                 $threadPreviews[$i]['ownNumber'] = $ownNumber;
                                 $threadPreviews[$i]['timestamp'] = $result[0]['last_message'];
                                 $threadPreviews[$i]['groupUUID'] = null;
-                                $threadPreviews[$i]['groupMembers'] = null; 
+                                $threadPreviews[$i]['groupMembers'] = null;
+                                $threadPreviews[$i]['archived'] = $threadArchived;
+                                $deletedAtByIndex[$i] = $threadDeletedAt;
                             }
                         }
                     }
@@ -258,12 +270,15 @@ if($conversations){
                 
             //else build no contact solo preview
         }
-        $i++;
+        if (isset($threadPreviews[$i])) {
+            $i++;
+        }
     }
     // //this is where we fetch and attach the bodyPreviews
     // this is also where we may want to do our initial unread notification calculation
     $i=0;
     foreach($threadPreviews as $preview){
+        $deletedAt = $deletedAtByIndex[$i] ?? null;
         $sql = "SELECT * FROM webtexting_messages WHERE extension_uuid = :extension_uuid AND domain_uuid = :domain_uuid AND ";
         if ($preview['groupUUID'] ) {
             $sql .= "group_uuid = :group_uuid";
@@ -272,17 +287,24 @@ if($conversations){
             $sql .= "(from_number = :number OR to_number = :number) AND group_uuid IS NULL";
             $parameters['number'] = $preview['remoteNumber'];
         }
+        if ($deletedAt !== null) {
+            $sql .= " AND start_stamp > (:deleted_at::timestamptz)::timestamp";
+            $parameters['deleted_at'] = $deletedAt;
+        }
         $sql .= " ORDER BY start_stamp DESC LIMIT 1";
         $parameters['extension_uuid'] = $extension['extension_uuid'];
         $parameters['domain_uuid'] = $domain_uuid;
         $last_message = $database->select($sql, $parameters, 'all');
         unset($parameters);
-        if($last_message[0]['content_type'] == 'message/cpim'){
-            $threadPreviews[$i]['bodyPreview'] = 'MMS Message.';
-        }
-        else{
-            $threadPreviews[$i]['bodyPreview'] = $last_message[0]['message'];
-    
+        if (!empty($last_message) && isset($last_message[0])) {
+            if($last_message[0]['content_type'] == 'message/cpim'){
+                $threadPreviews[$i]['bodyPreview'] = 'MMS Message.';
+            }
+            else{
+                $threadPreviews[$i]['bodyPreview'] = $last_message[0]['message'];
+            }
+        } else {
+            $threadPreviews[$i]['bodyPreview'] = '';
         }
         $last_message = false;
         if($preview['threadUUID']){
@@ -297,6 +319,10 @@ if($conversations){
                 //here is where we would want to prepare and execute the count since last seen query
                 $sql = "SELECT COUNT(*) from webtexting_messages WHERE extension_uuid = :extension_uuid AND domain_uuid = :domain_uuid AND
                 (start_stamp BETWEEN :last_seen_stamp AND NOW()) AND ";
+                if ($deletedAt !== null) {
+                    $sql .= "start_stamp > (:deleted_at::timestamptz)::timestamp AND ";
+                    $parameters['deleted_at'] = $deletedAt;
+                }
                 if ($preview['groupUUID'] != null) {
                     $sql .= "group_uuid = :group_uuid AND (to_number = :own_number AND NOT (from_number = to_number));";
                     $parameters['own_number'] = $ownNumber;

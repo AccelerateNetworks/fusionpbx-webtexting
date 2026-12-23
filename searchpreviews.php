@@ -4,6 +4,7 @@ require_once "root.php";
 require_once "resources/require.php";
 require_once "resources/check_auth.php";
 require_once __DIR__ . "/src/WebtextingContacts.php";
+require_once __DIR__ . "/src/ThreadLifecycleHelper.php";
 
 header("Content-Type: application/json");
 
@@ -49,13 +50,17 @@ $is_phone_like = ($query_string !== '' && $digits_only !== '' && preg_match('/^[
 $search_term = $is_phone_like ? $digits_only : $query_string;
 
 $threadPreviews = [];
+$deletedAtByIndex = [];
 $usedNumbers = [];
 $contacts = [];
+$view = ThreadLifecycleHelper::normalizeView($_GET['view'] ?? null);
+$visibilityWhere = ThreadLifecycleHelper::buildVisibilityWhereSql($view, 'webtexting_threads');
 
 $sql = "SELECT *
 FROM webtexting_threads, v_contacts, v_contact_phones
 WHERE webtexting_threads.domain_uuid = :domain_uuid
 AND webtexting_threads.local_number = :own_number
+AND {$visibilityWhere}
 AND webtexting_threads.domain_uuid = v_contacts.domain_uuid
 AND v_contact_phones.contact_uuid = v_contacts.contact_uuid
 AND (
@@ -135,6 +140,8 @@ if($solo_conversations){
             $threadPreviews[$z]['displayName'] = implode(" ", $name_parts);
             $contacts[$solo['remote_number']] = $threadPreviews[$z]['displayName'] ;
         }
+        $threadPreviews[$z]['archived'] = !empty($solo['archived_at']);
+        $deletedAtByIndex[$z] = !empty($solo['deleted_at']) ? $solo['deleted_at'] : null;
         $z++;
     }
 }
@@ -148,10 +155,13 @@ where webtexting_groups.domain_uuid = :domain_uuid
 	AND  webtexting_threads.domain_uuid = :domain_uuid
     AND webtexting_threads.domain_uuid = webtexting_groups.domain_uuid
 	AND extension_uuid = :extension_uuid
+	AND webtexting_threads.local_number = :own_number
+	AND {$visibilityWhere}
 	AND webtexting_threads.group_uuid = webtexting_groups.group_uuid
 	AND LOWER(webtexting_groups.name)  LIKE  LOWER('%'||:query_string||'%' ) ";
 $parameters['extension_uuid'] = $extension['extension_uuid'];
 $parameters['domain_uuid'] = $domain_uuid;
+$parameters['own_number'] = $ownNumber;
 $parameters['query_string'] = $search_term;
 
 $groups = $database->select($sql, $parameters, 'all');
@@ -225,6 +235,8 @@ if($groups){
         $threadPreviews[$z]['ownNumber'] = $ownNumber;
         $threadPreviews[$z]['timestamp'] = $group['last_message'];
         $threadPreviews[$z]['displayName'] = $display_name;
+        $threadPreviews[$z]['archived'] = !empty($group['archived_at']);
+        $deletedAtByIndex[$z] = !empty($group['deleted_at']) ? $group['deleted_at'] : null;
         $z++;
     }
 }
@@ -233,6 +245,7 @@ $sql = "SELECT *
     FROM webtexting_threads
     WHERE webtexting_threads.domain_uuid = :domain_uuid
     AND webtexting_threads.local_number = :own_number
+    AND {$visibilityWhere}
     AND webtexting_threads.group_uuid IS NULL
     AND (
         webtexting_threads.remote_number LIKE LOWER('%'||:query_string||'%')
@@ -258,6 +271,8 @@ if ($local_to_remote_conversations) {
         $threadPreviews[$z]['link'] = "thread.php?extension_uuid=".$extension['extension_uuid']."&number=".$local_to_remote['remote_number'];
         $threadPreviews[$z]['ownNumber'] = $ownNumber;
         $threadPreviews[$z]['timestamp'] = $local_to_remote['last_message'];
+        $threadPreviews[$z]['archived'] = !empty($local_to_remote['archived_at']);
+        $deletedAtByIndex[$z] = !empty($local_to_remote['deleted_at']) ? $local_to_remote['deleted_at'] : null;
         $z++;
     }
 }
@@ -267,6 +282,7 @@ if ($local_to_remote_conversations) {
 //we could modify this to provide our initial unread message count as well
 $z=0;
 foreach($threadPreviews as $preview){
+    $deletedAt = $deletedAtByIndex[$z] ?? null;
     $sql = "SELECT * FROM webtexting_messages WHERE extension_uuid = :extension_uuid AND domain_uuid = :domain_uuid AND ";
     if (!empty($preview['groupUUID'])) {
         $sql .= "group_uuid = :group_uuid";
@@ -274,6 +290,10 @@ foreach($threadPreviews as $preview){
     } else {
         $sql .= "(from_number = :number OR to_number = :number) AND group_uuid IS NULL";
         $parameters['number'] = $preview['remoteNumber'];
+    }
+    if ($deletedAt !== null) {
+        $sql .= " AND start_stamp > (:deleted_at::timestamptz)::timestamp";
+        $parameters['deleted_at'] = $deletedAt;
     }
     $sql .= " ORDER BY start_stamp DESC LIMIT 1";
     $parameters['extension_uuid'] = $extension['extension_uuid'];
@@ -306,6 +326,10 @@ foreach($threadPreviews as $preview){
             //here is where we would want to prepare and execute the count since last seen query
             $sql = "SELECT COUNT(*) from webtexting_messages WHERE extension_uuid = :extension_uuid AND domain_uuid = :domain_uuid AND
             (start_stamp BETWEEN :last_seen_stamp AND NOW()) AND ";
+            if ($deletedAt !== null) {
+                $sql .= "start_stamp > (:deleted_at::timestamptz)::timestamp AND ";
+                $parameters['deleted_at'] = $deletedAt;
+            }
             if (!empty($preview['groupUUID'])) {
                 $sql .= "group_uuid = :group_uuid AND (to_number = :own_number AND NOT (from_number = to_number));";
                 $parameters['own_number'] = $ownNumber;

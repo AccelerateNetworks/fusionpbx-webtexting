@@ -16,6 +16,7 @@ import AlertFactory from '../Alerts/AlertFactory.vue';
 import { checkIfForwardedAddress, checkForwardingRequest } from '../../lib/checkIfForwarded';
 import { ForwardingCheckResponseObject } from '../EmailForwardMenu/EmailForwardMenu.vue';
 import { toIsoUtcTimestamp } from '../../lib/timestamps';
+import { applyThreadMutationToPreviews, ThreadActionType, ThreadView } from '../../lib/threadActions';
 
 const RESUME_REFRESH_THROTTLE_MS = 1500;
 
@@ -101,6 +102,8 @@ export default {
                 }
                 temp.bodyPreview = bodyText;
                 temp.timestamp = isoTimestamp;
+                // Fable MF3: live activity unarchives the thread immediately on the client
+                temp.archived = false;
                 this.state.previews.set(previewKey, temp);
                 return true;
             };
@@ -132,6 +135,11 @@ export default {
                 if (setPreview(previewKey, message.body ?? '')) {
                     return;
                 }
+            }
+            // Fable MF3: If a reply arrives for a just-archived or previously deleted conversation
+            // (not currently in state.previews), refresh the first page of Inbox immediately.
+            if (state.activeView === 'active' && this.extensionUUID) {
+                loadPreviews(this.extensionUUID, undefined, true, 'active');
             }
             this.$forceUpdate();
         },
@@ -216,18 +224,51 @@ export default {
             const extUUID = (this.$route.query.extension_uuid as string) || this.extensionUUID;
             if (extUUID) {
                 this.loadedPreviews = false;
-                await searchPreviews(queryString, extUUID);
+                await searchPreviews(queryString, extUUID, state.activeView);
             }
             else {
                 emitter.emit("previews-done-loading");
                 alert("No Extension detected. Reload the page");
             }
         });
+        register("thread-view-change", async (payload: ThreadView | { view: ThreadView; filterString?: string }) => {
+            const rawView = typeof payload === 'string' ? payload : payload?.view;
+            const filterText = typeof payload === 'object' && payload?.filterString ? payload.filterString.trim() : '';
+            const nextView: ThreadView = rawView === 'archived' ? 'archived' : 'active';
+            if (state.activeView === nextView) {
+                return;
+            }
+            state.activeView = nextView;
+            state.previews.clear();
+            state.oldestMessage = null;
+            this.loadedPreviews = false;
+            emitter.emit("reset-more-previews");
+            if (filterText) {
+                await searchPreviews(filterText, this.extensionUUID, nextView);
+            } else {
+                await loadPreviews(this.extensionUUID, undefined, true, nextView);
+            }
+        });
+        register("thread-mutated", (payload: { key: string; action: ThreadActionType }) => {
+            if (!payload || !payload.key) {
+                return;
+            }
+            applyThreadMutationToPreviews(state.previews, payload.key, payload.action, state.activeView);
+            if (payload.action === 'delete') {
+                delete state.conversations[payload.key];
+            }
+            const activeKey = (this.$route.query.group as string) || (this.$route.query.number as string) || '';
+            if (activeKey === payload.key && (payload.action === 'delete' || (payload.action === 'archive' && state.activeView === 'active') || (payload.action === 'unarchive' && state.activeView === 'archived'))) {
+                this.title = '';
+                this.threadUUID = '';
+                this.contactEditLink = null;
+            }
+        });
         register("previews-built-and-loaded", () => {
             this.loadedPreviews = true;
         });
         register("backfill-previews-requested", () => {
-            loadPreviews(this.extensionUUID, state.oldestMessage);
+            loadPreviews(this.extensionUUID, state.oldestMessage, false, state.activeView);
         });
         register("add-template", async (queryString: saveTemplateQuery) => {
             if (queryString.template_uuid) {

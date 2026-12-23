@@ -935,4 +935,141 @@ describe('#80, #71, #85 Template & asset regression guards', () => {
         expect(alertFactorySrc).not.toContain('delete-template-failed');
         expect(delPhp).toContain('RETURNING email_template_uuid');
     });
+
+    test('supports conversation archiving, unarchiving, and soft-deletion (#92, #59)', async () => {
+        const { performThreadAction, applyThreadMutationToPreviews } = await import('./lib/threadActions');
+
+        const mockFetch = vi.fn();
+        mockFetch.mockResolvedValueOnce({
+            ok: true,
+            status: 200,
+            redirected: false,
+            headers: new Headers({ 'content-type': 'application/json' }),
+            json: async () => ({
+                ok: true,
+                action: 'archive',
+                threadUUID: '11111111-2222-3333-4444-555555555555',
+                archived: true,
+                archivedAt: '2026-12-23 00:00:00+00',
+                deletedAt: null,
+            }),
+        } as unknown as Response);
+
+        const archiveRes = await performThreadAction(
+            {
+                extension_uuid: 'ext-1',
+                action: 'archive',
+                remote_number: '12065550199',
+            },
+            mockFetch as unknown as typeof fetch,
+        );
+        expect(archiveRes.ok).toBe(true);
+        expect(archiveRes.archived).toBe(true);
+        expect(mockFetch).toHaveBeenCalledWith(
+            '/app/webtexting/thread-action.php',
+            expect.objectContaining({ method: 'POST' }),
+        );
+
+        // Session-expired HTML redirect is surfaced cleanly instead of crashing JSON.parse
+        mockFetch.mockResolvedValueOnce({
+            ok: true,
+            status: 200,
+            redirected: true,
+            headers: new Headers({ 'content-type': 'text/html' }),
+            json: async () => { throw new SyntaxError('Unexpected token <'); },
+        } as unknown as Response);
+        const expiredRes = await performThreadAction(
+            { extension_uuid: 'ext-1', action: 'delete', remote_number: '12065550199' },
+            mockFetch as unknown as typeof fetch,
+        );
+        expect(expiredRes.ok).toBe(false);
+        expect(expiredRes.sessionExpired).toBe(true);
+
+        // Missing extension / identifier fails fast without firing network request
+        const missingRes = await performThreadAction(
+            { extension_uuid: '', action: 'delete', remote_number: '12065550199' },
+            mockFetch as unknown as typeof fetch,
+        );
+        expect(missingRes.ok).toBe(false);
+        expect(mockFetch).toHaveBeenCalledTimes(2);
+
+        // Preview map mutations: archiving removes from Inbox; unarchiving removes from Archived; delete removes everywhere
+        const mkPreview = (key: string, archived: boolean) => ({
+            displayName: key,
+            bodyPreview: 'hi',
+            link: `thread.php?extension_uuid=ext-1&number=${key}`,
+            timestamp: '2026-12-23 00:00:00',
+            remoteNumber: key,
+            ownNumber: '12065550100',
+            archived,
+        });
+
+        const inboxMap = new Map([['12065550199', mkPreview('12065550199', false)]]);
+        applyThreadMutationToPreviews(inboxMap, '12065550199', 'archive', 'active');
+        expect(inboxMap.size).toBe(0);
+
+        const archivedMap = new Map([['12065550199', mkPreview('12065550199', true)]]);
+        applyThreadMutationToPreviews(archivedMap, '12065550199', 'unarchive', 'archived');
+        expect(archivedMap.size).toBe(0);
+
+        const deleteMap = new Map([['12065550199', mkPreview('12065550199', false)]]);
+        applyThreadMutationToPreviews(deleteMap, '12065550199', 'delete', 'active');
+        expect(deleteMap.size).toBe(0);
+
+        // Verify backend and UI wiring invariants (incl. Fable batch 6 MF1–MF5)
+        const actionPhp = readFileSync(resolve(repoRoot, 'thread-action.php'), 'utf8');
+        const messagesPhp = readFileSync(resolve(repoRoot, 'messages.php'), 'utf8');
+        const threadListSrc = readFileSync(resolve(repoRoot, 'frontend/components/ThreadList/ThreadList.vue'), 'utf8');
+        const convoSrc = readFileSync(resolve(repoRoot, 'frontend/components/conversation/Conversation.vue'), 'utf8');
+        const sendBoxSrc = readFileSync(resolve(repoRoot, 'frontend/components/SendBox/SendBox.vue'), 'utf8');
+        const wtcSrc = readFileSync(resolve(repoRoot, 'frontend/components/WebTextingContainer/WebTextingContainer.vue'), 'utf8');
+        expect(actionPhp).toContain('GREATEST(NOW(), COALESCE(last_message, NOW()))');
+        expect(actionPhp).toContain('session_write_close()');
+        expect(actionPhp).toContain('application/json');
+        expect(actionPhp).toContain('resolveTargetScopes');
+        expect(messagesPhp).toContain('(:deleted_at::timestamptz)::timestamp');
+        expect(messagesPhp).toContain("WHEN webtexting_messages.direction = 'incoming'");
+        expect(threadListSrc).toContain('thread-view-change');
+        expect(convoSrc).toContain('thread-delete-confirm');
+        expect(convoSrc).not.toContain('this.threadUUID || previewThreadUUID');
+        expect(sendBoxSrc).toContain('thread-mutated');
+        expect(wtcSrc).toContain('temp.archived = false');
+
+        // Fable MF2: A dropped non-forced loadPreviews() call while one is in flight must NOT invalidate it
+        const { loadPreviews } = await import('./lib/backfillPreviews');
+        let resolveFirstFetch!: (val: Response) => void;
+        const firstFetchPromise = new Promise<Response>((res) => { resolveFirstFetch = res; });
+        const loadFetchSpy = vi.spyOn(globalThis, 'fetch').mockReturnValueOnce(firstFetchPromise);
+        const pdlSpy = vi.fn();
+        emitter.on('previews-done-loading', pdlSpy);
+        try {
+            const p1 = loadPreviews('ext-1', undefined, false, 'active');
+            // Concurrent non-forced call should drop without invalidating p1
+            await loadPreviews('ext-1', undefined, false, 'active');
+            resolveFirstFetch({
+                ok: true,
+                status: 200,
+                json: async () => ([
+                    {
+                        remoteNumber: '12065550177',
+                        displayName: 'Test Contact',
+                        contactEditLink: '',
+                        link: 'thread.php?extension_uuid=ext-1&number=12065550177',
+                        ownNumber: '12065550100',
+                        timestamp: '2026-12-23 00:00:00',
+                        bodyPreview: 'hello',
+                        newMessages: 0,
+                        archived: false,
+                    },
+                ]),
+            } as unknown as Response);
+            await p1;
+            expect(pdlSpy).toHaveBeenCalledTimes(1);
+            expect(state.previews.has('12065550177')).toBe(true);
+        } finally {
+            loadFetchSpy.mockRestore();
+            emitter.off('previews-done-loading', pdlSpy);
+            state.previews.delete('12065550177');
+        }
+    });
 });

@@ -17,13 +17,14 @@ jobs:
         run: |
           for f in src/Canonical.php src/WebtextingSecrets.php src/WebtextingContacts.php \
                    src/AccelerateNetworks.php src/S3Helper.php src/Messages.php \
-                   src/CPIM.php src/MessageSearchHelper.php \
+                   src/CPIM.php src/MessageSearchHelper.php src/ThreadLifecycleHelper.php \
                    tests/CanonicalTest.php tests/run_canonical_tests.php \
                    providers/accelerate-networks.php \
+                   app_config.php app_defaults.php \
                    outbound-hook.php notifications.php messages.php \
                    check-forwarding.php register-forwarding.php admin.php \
                    loadpreviews.php searchpreviews.php searchmessages.php threadlist.php thread.php \
-                   create-group.php get_groups.php \
+                   thread-action.php create-group.php get_groups.php \
                    loadtemplates.php message-templates.php deletetemplate.php \
                    upload-hook.php upload.php; do
             php -l "$f"

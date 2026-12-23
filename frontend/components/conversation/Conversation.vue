@@ -13,6 +13,8 @@ import {
 } from "../../lib/messageSearch";
 import { BackfillMessages } from "../../lib/backfill";
 import { parseUtcTimestamp } from "../../lib/timestamps";
+import { performThreadAction, ThreadActionType } from "../../lib/threadActions";
+import { clearDraft } from "../../lib/drafts";
 let fetchingActive = false;
 interface TestURLParams {
   extension_uuid: String;
@@ -179,6 +181,9 @@ export default {
       searchLoading: false,
       searchError: "",
       searchStatusNote: "",
+      deleteConfirmOpen: false,
+      threadActionBusy: false,
+      threadActionError: "",
       _searchTimer: null as ReturnType<typeof setTimeout> | null,
       _searchAbortController: null as AbortController | null,
       _searchRequestId: 0,
@@ -207,6 +212,18 @@ export default {
         return `${this.contactAddLink}#phone_number=${encodeURIComponent(this.remoteNumber)}`;
       }
       return this.contactAddLink;
+    },
+    isCurrentThreadArchived(): boolean {
+      const key =
+        (this.$route?.query?.group as string) ||
+        (this.$route?.query?.number as string) ||
+        this.conversationKey ||
+        "";
+      const preview = key ? this.state.previews?.get(key) : undefined;
+      if (preview && typeof preview.archived === "boolean") {
+        return preview.archived;
+      }
+      return this.state.activeView === "archived";
     },
   },
 
@@ -301,6 +318,7 @@ export default {
   watch: {
     remoteNumber: async function (rN) {
       this.resetConversationSearch(true);
+      this.resetThreadActionState();
       this.messages = [];
       this.backfillAvailable = true;
       if (this.$route.query.number || this.remoteNumber) {
@@ -316,6 +334,7 @@ export default {
     },
     groupUUID: function (gUUID) {
       this.resetConversationSearch(true);
+      this.resetThreadActionState();
       this.messages = [];
       this.showAllGroupMembers = false;
       if (this.$route.query.group) {
@@ -328,6 +347,76 @@ export default {
     },
   },
   methods: {
+    resetThreadActionState() {
+      this.deleteConfirmOpen = false;
+      this.threadActionBusy = false;
+      this.threadActionError = "";
+    },
+    async runThreadLifecycleAction(action: ThreadActionType) {
+      if (this.threadActionBusy) {
+        return;
+      }
+      const extUUID =
+        (this.$route?.query?.extension_uuid as string) ||
+        this.extension_uuid ||
+        "";
+      const activeGroup =
+        (this.$route?.query?.group as string) || this.groupUUID || "";
+      const activeNumber = activeGroup
+        ? ""
+        : ((this.$route?.query?.number as string) || this.remoteNumber || "");
+      const key = activeGroup || activeNumber || this.conversationKey || "";
+      // Fable MF1: Never send the potentially stale container `this.threadUUID` prop
+      // (which does not update on browser Back/Forward). Only include the preview's
+      // UUID for the exact active route key, and always pair it with group_uuid/remote_number.
+      const previewThreadUUID = key ? this.state.previews?.get(key)?.threadUUID : undefined;
+
+      this.threadActionBusy = true;
+      this.threadActionError = "";
+      try {
+        const result = await performThreadAction({
+          extension_uuid: extUUID,
+          action,
+          thread_uuid: previewThreadUUID || undefined,
+          group_uuid: activeGroup || undefined,
+          remote_number: activeNumber || undefined,
+        });
+        const currentKeyAfterAwait =
+          (this.$route?.query?.group as string) ||
+          (this.$route?.query?.number as string) ||
+          "";
+        const stillSameThread = currentKeyAfterAwait === key;
+        if (!result.ok) {
+          if (stillSameThread) {
+            this.threadActionError = result.error || "Unable to update conversation.";
+          }
+          return;
+        }
+        if (stillSameThread) {
+          this.deleteConfirmOpen = false;
+        }
+        if (action === "delete" && extUUID && key) {
+          clearDraft(extUUID, key);
+        }
+        emitter.emit("thread-mutated", { key, action });
+        if (stillSameThread) {
+          emitter.emit("thread-change", { key: "", editLink: null });
+          if (this.$router && extUUID) {
+            this.$router.push(`/threadlist.php?extension_uuid=${encodeURIComponent(extUUID)}`);
+          }
+        }
+      } finally {
+        this.threadActionBusy = false;
+      }
+    },
+    toggleArchiveConversation() {
+      this.deleteConfirmOpen = false;
+      const action: ThreadActionType = this.isCurrentThreadArchived ? "unarchive" : "archive";
+      this.runThreadLifecycleAction(action);
+    },
+    confirmDeleteConversation() {
+      this.runThreadLifecycleAction("delete");
+    },
     toggleConversationSearch() {
       if (this.searchOpen) {
         this.resetConversationSearch(true);
@@ -700,6 +789,27 @@ export default {
         >
           <span class="fas fa-search fa-fw"></span>
         </button>
+        <button
+          type="button"
+          class="white btn btn-large conversation-archive-btn"
+          :disabled="threadActionBusy"
+          :aria-label="isCurrentThreadArchived ? 'Unarchive conversation' : 'Archive conversation'"
+          :title="isCurrentThreadArchived ? 'Move back to Inbox' : 'Archive conversation'"
+          @click="toggleArchiveConversation"
+        >
+          <span :class="isCurrentThreadArchived ? 'fas fa-inbox fa-fw' : 'fas fa-archive fa-fw'"></span>
+        </button>
+        <button
+          type="button"
+          class="white btn btn-large conversation-delete-btn"
+          :disabled="threadActionBusy"
+          :aria-expanded="deleteConfirmOpen ? 'true' : 'false'"
+          aria-label="Delete conversation"
+          title="Delete conversation"
+          @click="deleteConfirmOpen = !deleteConfirmOpen; threadActionError = ''"
+        >
+          <span class="fas fa-trash-alt fa-fw"></span>
+        </button>
         <a
           v-if="contactEditLink"
           :href="contactEditLink"
@@ -726,6 +836,40 @@ export default {
           <span class="fas fa-edit fa-fw"> </span>
         </a>
       </div>
+    </div>
+    <div
+      v-if="deleteConfirmOpen"
+      class="thread-delete-confirm"
+      role="alertdialog"
+      tabindex="-1"
+      aria-label="Confirm delete conversation"
+      @keydown.esc="deleteConfirmOpen = false"
+    >
+      <span class="thread-delete-confirm-text">
+        Delete this conversation? Past messages will be hidden; new messages will start a fresh thread.
+      </span>
+      <div class="thread-delete-confirm-actions">
+        <button
+          type="button"
+          class="btn btn-sm btn-secondary"
+          :disabled="threadActionBusy"
+          @click="deleteConfirmOpen = false"
+        >
+          Cancel
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm btn-danger"
+          :disabled="threadActionBusy"
+          @click="confirmDeleteConversation"
+        >
+          {{ threadActionBusy ? 'Deleting...' : 'Delete' }}
+        </button>
+      </div>
+    </div>
+    <div v-if="threadActionError" class="thread-action-error" role="alert">
+      <span>{{ threadActionError }}</span>
+      <button type="button" class="thread-action-error-close" aria-label="Dismiss error" @click="threadActionError = ''">&times;</button>
     </div>
     <div v-if="searchOpen" class="conversation-search-panel">
       <form class="conversation-search-bar" @submit.prevent="runConversationSearch">
@@ -993,6 +1137,44 @@ export default {
   outline: 2px solid #5f9fd3;
   border-radius: 0.5rem;
   background-color: rgba(95, 159, 211, 0.15);
+}
+
+.thread-delete-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.55rem 0.75rem;
+  background-color: #fff3f3;
+  border-bottom: 1px solid #f0c2c2;
+  color: #7c1d1d;
+  font-size: 0.85rem;
+}
+
+.thread-delete-confirm-actions {
+  display: flex;
+  gap: 0.4rem;
+}
+
+.thread-action-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.45rem 0.75rem;
+  background-color: #fde8e8;
+  border-bottom: 1px solid #f5b8b8;
+  color: #8b1e1e;
+  font-size: 0.85rem;
+}
+
+.thread-action-error-close {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 1.1rem;
+  line-height: 1;
+  cursor: pointer;
 }
 
 .message-container {

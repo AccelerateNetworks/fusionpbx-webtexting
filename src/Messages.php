@@ -254,10 +254,10 @@ final class Messages
         $db->execute($sql, $parameters);
         unset($parameters);
 
-        // bump the relevant thread
-        $sql = "UPDATE webtexting_threads SET last_message = NOW() WHERE domain_uuid = :domain_uuid AND remote_number = :remote_number AND local_number= :local_number AND group_uuid IS NULL RETURNING *";
+        // bump the relevant thread (and auto-unarchive on new activity, #59/#92)
+        $sql = "UPDATE webtexting_threads SET last_message = NOW(), archived_at = NULL WHERE domain_uuid = :domain_uuid AND remote_number = :remote_number AND local_number= :local_number AND group_uuid IS NULL RETURNING *";
         if ($groupUUID != null) {
-            $sql = "UPDATE webtexting_threads SET last_message = NOW() WHERE domain_uuid = :domain_uuid AND group_uuid = :group_uuid AND local_number= :local_number RETURNING *";
+            $sql = "UPDATE webtexting_threads SET last_message = NOW(), archived_at = NULL WHERE domain_uuid = :domain_uuid AND group_uuid = :group_uuid AND local_number= :local_number RETURNING *";
             $parameters['group_uuid'] = $groupUUID;
         } else {
             $parameters['remote_number'] = $remote_number;
@@ -265,7 +265,9 @@ final class Messages
         $parameters['domain_uuid'] = $domainUUID;
         $parameters['local_number'] = $local_number;
         $thread = $db->select($sql, $parameters, 'row');
-        if (!$thread) {
+        $dbCode = isset($db->message['code']) ? (string) $db->message['code'] : '';
+        // Only insert when the UPDATE succeeded cleanly with 0 rows; never duplicate on SQL error (Fable MF4)
+        if (!$thread && ($dbCode === '' || $dbCode === '200')) {
             $sql = "INSERT INTO webtexting_threads (domain_uuid, remote_number, local_number, last_message) VALUES (:domain_uuid, :remote_number, :local_number, NOW())";
             if ($groupUUID != null) {
                 $sql = "INSERT INTO webtexting_threads (domain_uuid, group_uuid, local_number, last_message) VALUES (:domain_uuid, :group_uuid, :local_number, NOW())";

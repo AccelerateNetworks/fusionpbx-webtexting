@@ -2,9 +2,10 @@
 import ThreadSearch from '../ThreadSearch/ThreadSearch.vue';
 import ThreadPreview from '../ThreadPreview/ThreadPreview.vue';
 import PaginatorButton from '../PaginatorButton/PaginatorButton.vue';
-import {emitter, ThreadChangePayload, ThreadPreviewData} from '../../lib/global';
+import {emitter, state, ThreadChangePayload, ThreadPreviewData} from '../../lib/global';
 import { previewMatchesFilter } from '../../lib/phoneSearch';
 import { compareTimestampsDesc } from '../../lib/timestamps';
+import { ThreadView } from '../../lib/threadActions';
 
 export default {
     name: 'ThreadList',
@@ -24,6 +25,7 @@ export default {
     components: { ThreadPreview, ThreadSearch, PaginatorButton },
     data() {
         return {
+            state: state,
             activeThread: '',
             filterString: '',
             displaySearch: false,
@@ -37,11 +39,17 @@ export default {
         };
     },
     computed: {
+        activeView(): ThreadView {
+            return this.state.activeView || 'active';
+        },
         filteredPreviews(): Map<String, ThreadPreviewData> {
             return this.filteredAndSortedPreviews();
         },
         showNotFound(): boolean {
             return Boolean(this.loaded && this.filterString.trim().length > 0 && this.filteredPreviews.size === 0);
+        },
+        showEmptyArchived(): boolean {
+            return Boolean(this.loaded && this.activeView === 'archived' && !this.filterString.trim() && this.filteredPreviews.size === 0);
         },
     },
     watch:{
@@ -63,12 +71,21 @@ export default {
             const newThread = {key:'', editLink:null}
             emitter.emit('thread-change',newThread);
         },
+        selectView(view: ThreadView) {
+            if (this.activeView === view) {
+                return;
+            }
+            this.backfillPreviewAvailable = true;
+            emitter.emit('thread-view-change', { view, filterString: this.filterString.trim() });
+        },
         filteredAndSortedPreviews() {
             // Keep already-loaded previews rendered while fetching more so scroll position is preserved (#78)
+            // Also isolate Inbox vs Archived threads cleanly (#59)
+            const wantArchived = this.activeView === 'archived';
             if (this.threadPreviews) {
                 return new Map<String, ThreadPreviewData>(
                     [...this.threadPreviews]
-                        .filter(([key, value]) => previewMatchesFilter(String(key), value, this.filterString))
+                        .filter(([key, value]) => Boolean(value?.archived) === wantArchived && previewMatchesFilter(String(key), value, this.filterString))
                         .sort((a, b) => compareTimestampsDesc(a[1]?.timestamp, b[1]?.timestamp)),
                 );
             }
@@ -139,6 +156,9 @@ export default {
         const onNoMorePreviews = () => {
             this.backfillPreviewAvailable = false;
         };
+        const onResetMorePreviews = () => {
+            this.backfillPreviewAvailable = true;
+        };
 
         this._handlers = {
             'thread-change': onThreadChange,
@@ -148,6 +168,7 @@ export default {
             'previews-done-loading': onPreviewsDoneLoading,
             'load-more-clicked': onLoadMoreClicked,
             'no-more-previews': onNoMorePreviews,
+            'reset-more-previews': onResetMorePreviews,
         };
         for (const [evt, fn] of Object.entries(this._handlers)) {
             emitter.on(evt, fn);
@@ -224,6 +245,28 @@ export default {
                 <a id="notification-btn" role="button" class="fas fa-bell-slash fa-fw f btn btn-large" onclick="toggleNotifications()" aria-label="toggle notifications"></a>
             </div>
         </div>
+        <div class="threadlist-view-tabs" role="tablist" aria-label="Conversation folders">
+            <button
+                type="button"
+                role="tab"
+                class="threadlist-view-tab"
+                :class="{ 'is-active': activeView === 'active' }"
+                :aria-selected="activeView === 'active' ? 'true' : 'false'"
+                @click="selectView('active')"
+            >
+                Inbox
+            </button>
+            <button
+                type="button"
+                role="tab"
+                class="threadlist-view-tab"
+                :class="{ 'is-active': activeView === 'archived' }"
+                :aria-selected="activeView === 'archived' ? 'true' : 'false'"
+                @click="selectView('archived')"
+            >
+                Archived
+            </button>
+        </div>
         <ThreadSearch v-if='true'></ThreadSearch>
         <div class='threadlist-table' ref="threadlist_table">
             <div class="preview_list_container">
@@ -235,6 +278,9 @@ export default {
                 </div>
                 <div v-if="showNotFound" class="search-not-found" role="status">
                     No conversations found for "{{ filterString }}"
+                </div>
+                <div v-else-if="showEmptyArchived" class="search-not-found" role="status">
+                    No archived conversations
                 </div>
                 <div v-if="!loaded" class="load-animation-container" >
                     <img src="../../../loading-spinner.svg" alt="loading animation" width="75" height="75"/>
@@ -364,6 +410,30 @@ export default {
     text-align: center;
     color: #666;
     font-size: 0.95rem;
+}
+.threadlist-view-tabs{
+    display: flex;
+    border-bottom: 1px solid #d7e3ee;
+    background-color: #f4f8fc;
+}
+.threadlist-view-tab{
+    flex: 1 1 50%;
+    border: none;
+    background: transparent;
+    padding: 0.45rem 0.5rem;
+    font-size: 0.85rem;
+    font-weight: 600;
+    color: #496780;
+    cursor: pointer;
+    border-bottom: 2px solid transparent;
+}
+.threadlist-view-tab:hover{
+    background-color: #e9f2fa;
+}
+.threadlist-view-tab.is-active{
+    color: #1f5c8f;
+    border-bottom-color: #3178B1;
+    background-color: #ffffff;
 }
 
 

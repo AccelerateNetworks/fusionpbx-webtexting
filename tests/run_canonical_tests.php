@@ -4,6 +4,7 @@ declare(strict_types=1);
 require_once __DIR__ . '/../src/Canonical.php';
 require_once __DIR__ . '/../src/AccelerateNetworks.php';
 require_once __DIR__ . '/../src/MessageSearchHelper.php';
+require_once __DIR__ . '/../src/ThreadLifecycleHelper.php';
 
 $raw = file_get_contents(__DIR__ . '/vectors/numbers.json');
 if ($raw === false) {
@@ -139,9 +140,52 @@ $assertSame(1, count($filtered['messages']), '#67 filterRows keeps multi-paragra
 $assertSame('m1', $filtered['messages'][0]['message_uuid'], '#67 filterRows kept m1');
 $assertSame(true, $filtered['hasMore'], '#67 filterRows sets hasMore when SQL cap reached even after post-filtering');
 
+// #92/#59 ThreadLifecycleHelper: view normalization, actions, visibility SQL, and target scope resolution
+$assertSame('active', ThreadLifecycleHelper::normalizeView(null), '#59 null view defaults to active');
+$assertSame('active', ThreadLifecycleHelper::normalizeView('garbage'), '#59 unknown view defaults to active');
+$assertSame('archived', ThreadLifecycleHelper::normalizeView('ARCHIVED'), '#59 ARCHIVED normalizes to archived');
+
+$assertSame('archive', ThreadLifecycleHelper::validateAction('Archive'), '#59 validateAction archive');
+$assertSame('unarchive', ThreadLifecycleHelper::validateAction('unarchive'), '#59 validateAction unarchive');
+$assertSame('delete', ThreadLifecycleHelper::validateAction('DELETE'), '#92 validateAction delete');
+$assertSame(null, ThreadLifecycleHelper::validateAction('drop'), '#92 invalid action rejected');
+$assertSame(null, ThreadLifecycleHelper::validateAction(null), '#92 null action rejected');
+
+$activeSql = ThreadLifecycleHelper::buildVisibilityWhereSql('active', 'webtexting_threads');
+$assertSame(
+    '(webtexting_threads.deleted_at IS NULL OR webtexting_threads.last_message > webtexting_threads.deleted_at) AND webtexting_threads.archived_at IS NULL',
+    $activeSql,
+    '#59/#92 active visibility SQL hides deleted and archived threads'
+);
+$archivedSql = ThreadLifecycleHelper::buildVisibilityWhereSql('archived', 'webtexting_threads');
+$assertSame(
+    '(webtexting_threads.deleted_at IS NULL OR webtexting_threads.last_message > webtexting_threads.deleted_at) AND webtexting_threads.archived_at IS NOT NULL',
+    $archivedSql,
+    '#59/#92 archived visibility SQL hides deleted and selects archived threads'
+);
+
+$validUuid = '11111111-2222-3333-4444-555555555555';
+$groupUuid = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+$assertSame(['thread_uuid' => $validUuid], ThreadLifecycleHelper::resolveTargetScopes(['thread_uuid' => $validUuid]), '#92 thread_uuid target');
+$assertSame(
+    ['thread_uuid' => $validUuid, 'remote_number' => '12068588757'],
+    ThreadLifecycleHelper::resolveTargetScopes(['thread_uuid' => $validUuid, 'remote_number' => '(206) 858-8757']),
+    '#92 MF1 combines thread_uuid and remote_number so server ANDs both'
+);
+$assertSame(
+    ['thread_uuid' => $validUuid, 'group_uuid' => $groupUuid],
+    ThreadLifecycleHelper::resolveTargetScopes(['thread_uuid' => $validUuid, 'group_uuid' => $groupUuid]),
+    '#92 MF1 combines thread_uuid and group_uuid so server ANDs both'
+);
+$assertSame(null, ThreadLifecycleHelper::resolveTargetScopes(['thread_uuid' => 'not-a-uuid']), '#92 malformed thread_uuid rejected');
+$assertSame(null, ThreadLifecycleHelper::resolveTargetScopes(['group_uuid' => $groupUuid, 'remote_number' => '12068588757']), '#92 conflicting group_uuid + remote_number rejected');
+$assertSame(['group_uuid' => $validUuid], ThreadLifecycleHelper::resolveTargetScopes(['group_uuid' => $validUuid]), '#92 group_uuid target');
+$assertSame(['remote_number' => '12068588757'], ThreadLifecycleHelper::resolveTargetScopes(['remote_number' => '(206) 858-8757']), '#92 remote_number canonicalized');
+$assertSame(null, ThreadLifecycleHelper::resolveTargetScopes([]), '#92 empty scope rejected');
+
 if ($failures > 0) {
     fwrite(STDERR, sprintf("FAILED: %d failures, %d passed\n", $failures, $passed));
     exit(1);
 }
 
-echo sprintf("OK: %d Canonical + AdminRouting + MessageSearch assertions passed (PHP %s)\n", $passed, PHP_VERSION);
+echo sprintf("OK: %d Canonical + AdminRouting + MessageSearch + ThreadLifecycle assertions passed (PHP %s)\n", $passed, PHP_VERSION);

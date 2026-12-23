@@ -79,12 +79,45 @@ if ($groupParam !== '') {
 $parameters['pattern'] = MessageSearchHelper::escapeLikePattern($query);
 
 $database = new database;
+
+// Respect soft-delete watermark (#92) so deleted messages never appear in search results
+$ownNumber = $database->select(
+    "SELECT phone_number FROM webtexting_destinations WHERE domain_uuid = :domain_uuid AND extension_uuid = :extension_uuid",
+    ['domain_uuid' => $domain_uuid, 'extension_uuid' => $extension['extension_uuid']],
+    'column'
+);
+if (is_string($ownNumber) && $ownNumber !== '' && $ownNumber[0] === '+') {
+    $ownNumber = substr($ownNumber, 1);
+}
+$threadDeletedAt = null;
+if (is_string($ownNumber) && $ownNumber !== '') {
+    if ($groupParam !== '') {
+        $threadDeletedAt = $database->select(
+            "SELECT deleted_at FROM webtexting_threads WHERE domain_uuid = :domain_uuid AND local_number = :local_number AND group_uuid = :group_uuid LIMIT 1",
+            ['domain_uuid' => $domain_uuid, 'local_number' => $ownNumber, 'group_uuid' => $groupParam],
+            'column'
+        );
+    } else if (!empty($parameters['number'])) {
+        $threadDeletedAt = $database->select(
+            "SELECT deleted_at FROM webtexting_threads WHERE domain_uuid = :domain_uuid AND local_number = :local_number AND remote_number = :remote_number AND group_uuid IS NULL LIMIT 1",
+            ['domain_uuid' => $domain_uuid, 'local_number' => $ownNumber, 'remote_number' => $parameters['number']],
+            'column'
+        );
+    }
+}
+$deletedAtClause = '';
+if (is_string($threadDeletedAt) && $threadDeletedAt !== '') {
+    $deletedAtClause = " AND start_stamp > (:deleted_at::timestamptz)::timestamp ";
+    $parameters['deleted_at'] = $threadDeletedAt;
+}
+
 // Exclude RCS file-transfer CPIM XML rows (<file-info / rcs-ft-http) before applying SQL_CAP
 $sql = "SELECT message_uuid, content_type, direction, from_number, to_number, group_uuid, message, start_stamp
         FROM webtexting_messages
         WHERE extension_uuid = :extension_uuid
           AND domain_uuid = :domain_uuid"
     . $scopeSql
+    . $deletedAtClause
     . " AND (content_type <> 'message/cpim' OR (message NOT LIKE '%<file-info%' AND message NOT LIKE '%rcs-ft-http%'))
         AND message ILIKE :pattern ESCAPE '!'
         ORDER BY start_stamp DESC

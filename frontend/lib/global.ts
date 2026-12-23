@@ -53,6 +53,7 @@ type ThreadPreviewData = {
     contactEditLink?: string,
     groupMembers?: Array<string>,
     threadUUID?: string,
+    archived?: boolean,
 }
 type ThreadPreviewConstructorArgs = {
     displayName: string
@@ -61,6 +62,7 @@ type ThreadPreviewConstructorArgs = {
     timestamp: string,
     remoteNumber: string,
     ownNumber: string,
+    archived?: boolean,
 }
 //what do we do when we need to add a thread to threadlist
 type GlobalState = {
@@ -72,7 +74,8 @@ type GlobalState = {
     page: number,
     oldestMessage: string,
     polling: boolean,
-    nowTick: number
+    nowTick: number,
+    activeView: 'active' | 'archived'
 };
 const QUERY_LIMIT = 20;  //this limits the number of threadpreview results per load request
 type PreviewData = Map<string, ThreadPreviewData>;
@@ -87,7 +90,8 @@ const state = reactive<GlobalState>({
     page: 0,
     oldestMessage: null,
     polling: false,
-    nowTick: Date.now()
+    nowTick: Date.now(),
+    activeView: 'active'
 });
 
 const emitter = mitt();

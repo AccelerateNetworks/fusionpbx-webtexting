@@ -160,8 +160,12 @@ try {
         'group_uuid' => $groupUUID,
         'local_number' => $ownNumber,
     ];
-    $sql = "UPDATE webtexting_threads SET last_message = NOW() WHERE domain_uuid = :domain_uuid AND group_uuid = :group_uuid AND local_number = :local_number RETURNING thread_uuid";
+    $sql = "UPDATE webtexting_threads SET last_message = NOW(), archived_at = NULL WHERE domain_uuid = :domain_uuid AND group_uuid = :group_uuid AND local_number = :local_number RETURNING thread_uuid";
     $thread = $database->select($sql, $threadParams, 'row');
+    $threadDbCode = isset($database->message['code']) ? (string) $database->message['code'] : '';
+    if (!$thread && $threadDbCode !== '' && $threadDbCode !== '200') {
+        throw new Exception($database->message['message'] ?? 'failed to update group thread');
+    }
     if (!$thread) {
         $sql = "INSERT INTO webtexting_threads (domain_uuid, group_uuid, local_number, last_message) VALUES (:domain_uuid, :group_uuid, :local_number, NOW())";
         if ($database->execute($sql, $threadParams) === false) {

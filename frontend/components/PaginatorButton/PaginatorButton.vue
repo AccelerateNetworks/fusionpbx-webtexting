@@ -9,6 +9,7 @@ export default{
         return {
             morePreviewsAvailable: true,
             _onNoMorePreviews: null as null | (() => void),
+            _onResetMorePreviews: null as null | (() => void),
         };
     },
     methods:{
@@ -23,12 +24,20 @@ export default{
             console.log("all done loading previews");
             this.morePreviewsAvailable = false;
         };
+        this._onResetMorePreviews = () => {
+            this.morePreviewsAvailable = true;
+        };
         emitter.on("no-more-previews", this._onNoMorePreviews);
+        emitter.on("reset-more-previews", this._onResetMorePreviews);
     },
     beforeUnmount() {
         if (this._onNoMorePreviews) {
             emitter.off("no-more-previews", this._onNoMorePreviews);
             this._onNoMorePreviews = null;
+        }
+        if (this._onResetMorePreviews) {
+            emitter.off("reset-more-previews", this._onResetMorePreviews);
+            this._onResetMorePreviews = null;
         }
     },
 

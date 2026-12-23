@@ -577,10 +577,21 @@ export default {
       this.templatesLoading = false;
       this.templatesError = err?.message || "Failed to load quick responses.";
     };
+    const onThreadMutated = (payload: { key?: string; action?: string }) => {
+      if (payload?.action === "delete" && payload.key && payload.key === this.draftConversationKey) {
+        this._switchingConversation = true;
+        this.enteredText = "";
+        clearDraft(this.effectiveExtensionUUID, payload.key);
+        this.$nextTick(() => {
+          this._switchingConversation = false;
+        });
+      }
+    };
     this._handlers = {
       "dropup-selection-recieved": onDropup,
       "backfill-template-complete": onTemplates,
       "templates-load-failed": onTemplatesFailed,
+      "thread-mutated": onThreadMutated,
     };
     for (const [evt, fn] of Object.entries(this._handlers)) {
       emitter.on(evt, fn);
