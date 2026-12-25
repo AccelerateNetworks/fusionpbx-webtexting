@@ -7,24 +7,38 @@ export default{
     },
     data(){
         return {
-                morePreviewsAvailable: true}
+            morePreviewsAvailable: true,
+            _onNoMorePreviews: null as null | (() => void),
+            _onResetMorePreviews: null as null | (() => void),
+        };
     },
     methods:{
 
     paginatorClickFunction(){
-            const buttonData = document.getElementById('MORE-PREVIEWS');
-            //console.log("Button data:  ", buttonData);
+            emitter.emit("load-more-clicked");
             emitter.emit("backfill-previews-requested");
-            //console.log(state.page);
-            //console.log(updatePageNumber());
-
         },
     },
     mounted() {
-        emitter.on("no-more-previews", ()=>{
-            console.log("all done loading previews")
+        this._onNoMorePreviews = () => {
+            console.log("all done loading previews");
             this.morePreviewsAvailable = false;
-        })
+        };
+        this._onResetMorePreviews = () => {
+            this.morePreviewsAvailable = true;
+        };
+        emitter.on("no-more-previews", this._onNoMorePreviews);
+        emitter.on("reset-more-previews", this._onResetMorePreviews);
+    },
+    beforeUnmount() {
+        if (this._onNoMorePreviews) {
+            emitter.off("no-more-previews", this._onNoMorePreviews);
+            this._onNoMorePreviews = null;
+        }
+        if (this._onResetMorePreviews) {
+            emitter.off("reset-more-previews", this._onResetMorePreviews);
+            this._onResetMorePreviews = null;
+        }
     },
 
 }

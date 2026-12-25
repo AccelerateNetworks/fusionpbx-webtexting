@@ -84,8 +84,22 @@ final class CPIM
         }
     }
 
+    private static function _looksLikeHeaderBlock(string $block): bool
+    {
+        $lines = array_filter(explode("\n", $block), static fn(string $l): bool => trim($l) !== '');
+        if (count($lines) === 0) {
+            return false;
+        }
+        foreach ($lines as $line) {
+            if (preg_match('/^[A-Za-z0-9._-]+:\s*/', $line) !== 1) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /**
-     * Parse a CPIM message string
+     * Parse a CPIM message string (preserving multi-paragraph text bodies containing blank lines).
      * 
      * @param string $raw the raw CPIM message
      * 
@@ -95,11 +109,24 @@ final class CPIM
     {
         $message = new self();
 
-        $parts = explode("\n\n", str_replace("\r\n", "\n", $raw));
-        for($i = 0; $i < sizeof($parts)-1; $i++) {
-            $message->_addHeaders($parts[$i]);
+        $normalized = str_replace("\r\n", "\n", $raw);
+        $parts = explode("\n\n", $normalized, 3);
+        if (count($parts) === 1) {
+            $rawBody = $parts[0];
+        } else if (count($parts) === 2) {
+            $message->_addHeaders($parts[0]);
+            $rawBody = $parts[1];
+        } else {
+            // Standard RFC 3862 CPIM has two header blocks (outer CPIM + inner MIME) before the body;
+            // if the second block is not headers, treat it as the first paragraph of a 1-block CPIM body.
+            $message->_addHeaders($parts[0]);
+            if (self::_looksLikeHeaderBlock($parts[1])) {
+                $message->_addHeaders($parts[1]);
+                $rawBody = $parts[2];
+            } else {
+                $rawBody = $parts[1] . "\n\n" . $parts[2];
+            }
         }
-        $rawBody = $parts[sizeof($parts)-1];
         $message->body = $rawBody;
 
         // Linphone emits bare `&` in URL attribute values (technically-invalid XML).

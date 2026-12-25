@@ -14,7 +14,7 @@ final class WebtextingSecrets
     private const SETTINGS = [
         'auth_email', 'auth_secret',
         'mms_bucket', 'mms_bucket_endpoint', 'aws_access_key_id', 'aws_secret_key',
-        'acceleratenetworks_inbound_token',
+        'acceleratenetworks_inbound_token', 'webtexting_sync_token',
     ];
     private const TOKEN_CACHE = '/var/cache/fusionpbx/webtexting-api-token.json';
 

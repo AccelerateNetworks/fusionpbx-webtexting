@@ -2,10 +2,10 @@
 import ThreadSearch from '../ThreadSearch/ThreadSearch.vue';
 import ThreadPreview from '../ThreadPreview/ThreadPreview.vue';
 import PaginatorButton from '../PaginatorButton/PaginatorButton.vue';
-import {emitter, ThreadChangePayload, ThreadPreviewData} from '../../lib/global';
-
-
-
+import {emitter, state, ThreadChangePayload, ThreadPreviewData} from '../../lib/global';
+import { previewMatchesFilter } from '../../lib/phoneSearch';
+import { compareTimestampsDesc } from '../../lib/timestamps';
+import { ThreadView } from '../../lib/threadActions';
 
 export default {
     name: 'ThreadList',
@@ -24,18 +24,33 @@ export default {
     },
     components: { ThreadPreview, ThreadSearch, PaginatorButton },
     data() {
-        return { activeThread: '',
-                    filterString: '',
-                    displaySearch: false,
-                    loaded: false,
-                    backfillPreviewAvailable: true,}
+        return {
+            state: state,
+            activeThread: '',
+            filterString: '',
+            displaySearch: false,
+            loaded: false,
+            backfillPreviewAvailable: true,
+            pendingManualLoadMoreScroll: false,
+            prevPreviewCount: 0,
+            _handlers: {} as Record<string, any>,
+            _touchHandlers: null as null | { el: Element; start: any; move: any; end: any },
+            _loadMoreObserver: null as IntersectionObserver | null,
+        };
     },
     computed: {
-        recieveEmit(threadChangeObject:ThreadChangePayload) {
-            this.activeThread = threadChangeObject.key;
-            return this.activeThread;
+        activeView(): ThreadView {
+            return this.state.activeView || 'active';
         },
-        
+        filteredPreviews(): Map<String, ThreadPreviewData> {
+            return this.filteredAndSortedPreviews();
+        },
+        showNotFound(): boolean {
+            return Boolean(this.loaded && this.filterString.trim().length > 0 && this.filteredPreviews.size === 0);
+        },
+        showEmptyArchived(): boolean {
+            return Boolean(this.loaded && this.activeView === 'archived' && !this.filterString.trim() && this.filteredPreviews.size === 0);
+        },
     },
     watch:{
         threadPreviews:{
@@ -46,7 +61,7 @@ export default {
         
     },
     async created(){
-        if (this.threadPreviews){
+        if (this.threadPreviews && this.threadPreviews.size > 0){
             this.loaded = true;
         }
         
@@ -56,89 +71,154 @@ export default {
             const newThread = {key:'', editLink:null}
             emitter.emit('thread-change',newThread);
         },
+        selectView(view: ThreadView) {
+            if (this.activeView === view) {
+                return;
+            }
+            this.backfillPreviewAvailable = true;
+            emitter.emit('thread-view-change', { view, filterString: this.filterString.trim() });
+        },
         filteredAndSortedPreviews() {
-            if(this.loaded && this.threadPreviews){            
-                return new Map<String,ThreadPreviewData>([...this.threadPreviews].filter(([key, value]) => {
-                    if (value == null) {
-                        console.log("key for null value ", key)
-                        return false;
-                    }
-                    else if (value.displayName == null) {
-                        console.log("key for null value.displayName", key)
-                        return false;
-                    }
-                    //or contains number fragment
-                    return (value.displayName.toLowerCase().includes(this.filterString.toLowerCase()) || key.includes(this.filterString))
-                }
-                )
-                .sort(function(a,b) {
-
-                   return Date.parse(b[1].timestamp) - Date.parse(a[1].timestamp) ;
-
-                })
+            // Keep already-loaded previews rendered while fetching more so scroll position is preserved (#78)
+            // Also isolate Inbox vs Archived threads cleanly (#59)
+            const wantArchived = this.activeView === 'archived';
+            if (this.threadPreviews) {
+                return new Map<String, ThreadPreviewData>(
+                    [...this.threadPreviews]
+                        .filter(([key, value]) => Boolean(value?.archived) === wantArchived && previewMatchesFilter(String(key), value, this.filterString))
+                        .sort((a, b) => compareTimestampsDesc(a[1]?.timestamp, b[1]?.timestamp)),
                 );
-        }
-        else{
-            return new Map<string,ThreadPreviewData>();
-        }
-    },
-
-        
-        
+            }
+            return new Map<string, ThreadPreviewData>();
+        },
     },
     mounted(){
-        
-        
-        let touchstartY:any = 0;
+        let touchstartY: any = 0;
         const refreshElement = document.getElementsByClassName("threadlist-header")[0];
-        refreshElement.addEventListener('touchstart', (e:any) => {
-            touchstartY = e.touches[0].clientY;
-        });
-        refreshElement.addEventListener('touchmove', (e:any) => {
-            const touchY = e.touches[0].clientY;
-            const touchDiff = touchY - touchstartY;
-            let pullToRefresh = document.querySelector('.pull-to-refresh');
-            if (touchDiff > 0 && window.scrollY === 0 && pullToRefresh) {
-                pullToRefresh.classList.add('visible');
-                //e.preventDefault();
-            }
-        });
-        refreshElement.addEventListener('touchend', e => {
-            let pullToRefresh = document.querySelector('.pull-to-refresh');
-           
-        if (pullToRefresh && pullToRefresh.classList.contains('visible')) {
-            pullToRefresh.classList.remove('visible');
-            location.reload();
+        if (refreshElement) {
+            const onTouchStart = (e: any) => {
+                touchstartY = e.touches[0].clientY;
+            };
+            const onTouchMove = (e: any) => {
+                const touchY = e.touches[0].clientY;
+                const touchDiff = touchY - touchstartY;
+                const pullToRefresh = document.querySelector('.pull-to-refresh');
+                if (touchDiff > 0 && window.scrollY === 0 && pullToRefresh) {
+                    pullToRefresh.classList.add('visible');
+                }
+            };
+            const onTouchEnd = () => {
+                const pullToRefresh = document.querySelector('.pull-to-refresh');
+                if (pullToRefresh && pullToRefresh.classList.contains('visible')) {
+                    pullToRefresh.classList.remove('visible');
+                    location.reload();
+                }
+            };
+            refreshElement.addEventListener('touchstart', onTouchStart);
+            refreshElement.addEventListener('touchmove', onTouchMove);
+            refreshElement.addEventListener('touchend', onTouchEnd);
+            this._touchHandlers = { el: refreshElement, start: onTouchStart, move: onTouchMove, end: onTouchEnd };
         }
-        });
-        emitter.on('thread-change', (threadChangeObject:ThreadChangePayload) => {
+
+        const onThreadChange = (threadChangeObject: ThreadChangePayload) => {
             this.activeThread = threadChangeObject.key;
-            return this.activeThread;
-        })
-        emitter.on("update-last-message", ()=>{
+        };
+        const onUpdateLastMessage = () => {
             const temp = this.activeThread;
             this.activeThread = "";
             this.activeThread = temp;
-
-        })
-        emitter.on("update-filter-string",(filterString)=>{
-            this.filterString = filterString;
-        });
-        emitter.on("previews-loading",()=> {
-            this.loaded= false;
-        })
-        emitter.on("previews-done-loading",()=>{
-            //console.log("loaded" );
-            this.loaded= null;
+        };
+        const onUpdateFilterString = (filterString: string) => {
+            this.filterString = filterString || '';
+        };
+        const onPreviewsLoading = () => {
+            this.loaded = false;
+        };
+        const onPreviewsDoneLoading = () => {
             this.loaded = true;
-        })
-            
+            if (this.pendingManualLoadMoreScroll) {
+                this.pendingManualLoadMoreScroll = false;
+                const currentCount = this.threadPreviews ? this.threadPreviews.size : 0;
+                if (currentCount > this.prevPreviewCount) {
+                    this.$nextTick(() => {
+                        const container = this.$refs.threadlist_table as HTMLElement | undefined;
+                        if (container && typeof container.scrollBy === 'function') {
+                            container.scrollBy({ top: 180, behavior: 'smooth' });
+                        }
+                    });
+                }
+            }
+        };
+        const onLoadMoreClicked = () => {
+            this.prevPreviewCount = this.threadPreviews ? this.threadPreviews.size : 0;
+            this.pendingManualLoadMoreScroll = true;
+        };
+        const onNoMorePreviews = () => {
+            this.backfillPreviewAvailable = false;
+        };
+        const onResetMorePreviews = () => {
+            this.backfillPreviewAvailable = true;
+        };
+
+        this._handlers = {
+            'thread-change': onThreadChange,
+            'update-last-message': onUpdateLastMessage,
+            'update-filter-string': onUpdateFilterString,
+            'previews-loading': onPreviewsLoading,
+            'previews-done-loading': onPreviewsDoneLoading,
+            'load-more-clicked': onLoadMoreClicked,
+            'no-more-previews': onNoMorePreviews,
+            'reset-more-previews': onResetMorePreviews,
+        };
+        for (const [evt, fn] of Object.entries(this._handlers)) {
+            emitter.on(evt, fn);
+        }
+
+        // Auto-trigger Load More when the bottom of the thread list is reached (#79)
+        if (typeof IntersectionObserver !== 'undefined' && this.$refs.load_more_sentinel && this.$refs.threadlist_table) {
+            this._loadMoreObserver = new IntersectionObserver(
+                (entries) => {
+                    for (const entry of entries) {
+                        if (
+                            entry.isIntersecting &&
+                            this.loaded &&
+                            this.backfillPreviewAvailable &&
+                            !this.filterString.trim() &&
+                            this.threadPreviews &&
+                            this.threadPreviews.size > 0
+                        ) {
+                            emitter.emit("backfill-previews-requested");
+                        }
+                    }
+                },
+                {
+                    root: this.$refs.threadlist_table as Element,
+                    rootMargin: '100px',
+                    threshold: 0.1,
+                },
+            );
+            this._loadMoreObserver.observe(this.$refs.load_more_sentinel as Element);
+        }
+
+        // Sync notification bell icon & dataset.state when returning from MenuList (#71)
+        if (typeof window !== 'undefined' && typeof (window as any).syncNotificationButtonState === 'function') {
+            (window as any).syncNotificationButtonState();
+        }
     },
-    beforeDestroy() {
-        const refreshElement = document.getElementsByClassName("thread-header")[0];
-        refreshElement.removeEventListener('touchend', e );
-        refreshElement.removeEventListener('touchmove', e );
-        refreshElement.removeEventListener('touchestart', e );
+    beforeUnmount() {
+        if (this._loadMoreObserver) {
+            this._loadMoreObserver.disconnect();
+            this._loadMoreObserver = null;
+        }
+        if (this._touchHandlers) {
+            this._touchHandlers.el.removeEventListener('touchstart', this._touchHandlers.start);
+            this._touchHandlers.el.removeEventListener('touchmove', this._touchHandlers.move);
+            this._touchHandlers.el.removeEventListener('touchend', this._touchHandlers.end);
+            this._touchHandlers = null;
+        }
+        for (const [evt, fn] of Object.entries(this._handlers)) {
+            emitter.off(evt, fn);
+        }
     },
     
 }
@@ -165,19 +245,48 @@ export default {
                 <a id="notification-btn" role="button" class="fas fa-bell-slash fa-fw f btn btn-large" onclick="toggleNotifications()" aria-label="toggle notifications"></a>
             </div>
         </div>
+        <div class="threadlist-view-tabs" role="tablist" aria-label="Conversation folders">
+            <button
+                type="button"
+                role="tab"
+                class="threadlist-view-tab"
+                :class="{ 'is-active': activeView === 'active' }"
+                :aria-selected="activeView === 'active' ? 'true' : 'false'"
+                @click="selectView('active')"
+            >
+                Inbox
+            </button>
+            <button
+                type="button"
+                role="tab"
+                class="threadlist-view-tab"
+                :class="{ 'is-active': activeView === 'archived' }"
+                :aria-selected="activeView === 'archived' ? 'true' : 'false'"
+                @click="selectView('archived')"
+            >
+                Archived
+            </button>
+        </div>
         <ThreadSearch v-if='true'></ThreadSearch>
-        <div class='threadlist-table'>
+        <div class='threadlist-table' ref="threadlist_table">
             <div class="preview_list_container">
 
-                <div class="conditional_container"  ref="conditional_container" @scroll="onScroll">
-                    <ThreadPreview   v-for="[key,value] in filteredAndSortedPreviews()" :key="key"
+                <div class="conditional_container"  ref="conditional_container">
+                    <ThreadPreview v-for="[key,value] in filteredPreviews" :key="key"
                     v-bind="value" :activeThread="this.activeThread"  />
                     
                 </div>
-                <div  class="load-animation-container" >
+                <div v-if="showNotFound" class="search-not-found" role="status">
+                    No conversations found for "{{ filterString }}"
+                </div>
+                <div v-else-if="showEmptyArchived" class="search-not-found" role="status">
+                    No archived conversations
+                </div>
+                <div v-if="!loaded" class="load-animation-container" >
                     <img src="../../../loading-spinner.svg" alt="loading animation" width="75" height="75"/>
                 </div>
-                <PaginatorButton/>
+                <PaginatorButton v-show="!filterString.trim()" />
+                <div ref="load_more_sentinel" class="load-more-sentinel" aria-hidden="true"></div>
             </div>
         </div>
         <div class="link-container-container">
@@ -295,6 +404,36 @@ export default {
     display: flex;
     justify-content: center;
     align-items: center;
+}
+.search-not-found{
+    padding: 1.5rem 1rem;
+    text-align: center;
+    color: #666;
+    font-size: 0.95rem;
+}
+.threadlist-view-tabs{
+    display: flex;
+    border-bottom: 1px solid #d7e3ee;
+    background-color: #f4f8fc;
+}
+.threadlist-view-tab{
+    flex: 1 1 50%;
+    border: none;
+    background: transparent;
+    padding: 0.45rem 0.5rem;
+    font-size: 0.85rem;
+    font-weight: 600;
+    color: #496780;
+    cursor: pointer;
+    border-bottom: 2px solid transparent;
+}
+.threadlist-view-tab:hover{
+    background-color: #e9f2fa;
+}
+.threadlist-view-tab.is-active{
+    color: #1f5c8f;
+    border-bottom-color: #3178B1;
+    background-color: #ffffff;
 }
 
 

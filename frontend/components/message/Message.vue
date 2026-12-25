@@ -1,7 +1,15 @@
 <script lang="ts">
-import {  MessageData,emitter } from '../../lib/global';
-import type { PropType } from 'vue'
+import { MessageData, emitter } from '../../lib/global';
+import type { PropType } from 'vue';
 import Moment from 'moment';
+import { parseUtcTimestamp } from '../../lib/timestamps';
+import type { ReactionSummary } from '../../lib/reactions';
+import {
+    extractAttachmentFilename,
+    isVCardAttachment,
+    normalizeMediaType,
+    sanitizeAttachmentUrl,
+} from '../../lib/vcard';
 export default {
     data() {
         return {
@@ -9,6 +17,8 @@ export default {
             embedImage: null,
             embedVideo: null,
             download: null,
+            downloadIsVCard: false,
+            downloadFilename: null as string | null,
             timestampText: "-",
             interval: null,
             loaded: false,
@@ -31,6 +41,10 @@ export default {
             type: String,
             required: true
         },
+        reactions: {
+            type: Array as PropType<ReactionSummary[]>,
+            default: () => [],
+        },
     },
     methods: {
         bumpTimestamp() {            
@@ -52,33 +66,48 @@ export default {
         }
     },
     async mounted() {
-        //console.log(this.message.timestamp.toString()); 
-        this.timestampText = Moment(this.message.timestamp).local().format('MMM DD, YYYY h:mm');
+        const parsedTs = parseUtcTimestamp(this.message.timestamp);
+        this.timestampText = parsedTs ? parsedTs.local().format('MMM DD, YYYY h:mm') : '';
         if (this.message.cpim) {
             if (this.message.cpim.bodyText) {
                 this.text = this.message.cpim.bodyText;
                 return;
             }
-            //console.log(this.message.cpim.fileContentType);
-            switch (this.message.cpim.fileContentType) {
+            const mediaType = normalizeMediaType(this.message.cpim.fileContentType);
+            switch (mediaType) {
                 case "text/plain":
                     this.text = await this.message.cpim.getTextBody()
                     this.message.cpim.bodyText = this.text;
                     break
                 case "image/png":
-                this.embedImage = this.message.cpim.previewURL || this.message.cpim.fileURL;
+                case "image/jpg":
                 case "image/jpeg":
-                    this.embedImage = this.message.cpim.previewURL || this.message.cpim.fileURL;
-                    break;
                 case "image/gif":
-                    this.embedImage = this.message.cpim.previewURL || this.message.cpim.fileURL;
-                default:
-                    if (this.message.cpim.fileURL) {
-                        this.download = this.message.cpim.fileURL;
-                        const u = new URL(this.message.cpim.fileURL);
-                        const pathParts = u.pathname.split('/');
+                case "image/webp": {
+                    const safeImageUrl =
+                        sanitizeAttachmentUrl(this.message.cpim.previewURL, true) ||
+                        sanitizeAttachmentUrl(this.message.cpim.fileURL, false);
+                    if (safeImageUrl) {
+                        this.embedImage = safeImageUrl;
                     }
                     break;
+                }
+                default: {
+                    const safeDownloadUrl =
+                        sanitizeAttachmentUrl(this.message.cpim.previewURL, false) ||
+                        sanitizeAttachmentUrl(this.message.cpim.fileURL, false);
+                    if (safeDownloadUrl) {
+                        this.download = safeDownloadUrl;
+                        this.downloadIsVCard = isVCardAttachment(
+                            this.message.cpim.fileContentType,
+                            this.message.cpim.fileURL || safeDownloadUrl,
+                        );
+                        this.downloadFilename = extractAttachmentFilename(
+                            this.message.cpim.fileURL || safeDownloadUrl,
+                        );
+                    }
+                    break;
+                }
             }
         } else if (this.message.body) {
             this.text = this.message.body;
@@ -96,31 +125,65 @@ export default {
 </script>
 
 <template>
-    <div class="message-wrapper">
+    <div class="message-wrapper" :data-message-id="message.id">
         <div class="author" :class="this.message.direction">{{ this.lastSender == this.message.from ? "" :
             this.message.from }}</div>
         <div class="message" :class="this.message.direction">
             <p class="message-body text-break" v-if="this.text">{{ this.text }}</p>
             <p class="message-body" v-if="this.embedImage" ref="embed">
-                <a :href="embedImage" target="_blank">
+                <a :href="embedImage" target="_blank" rel="noopener noreferrer">
                     <img class="message-body-inline-media" :src="embedImage" v-on:load="emitLoaded" />
                 </a>
             </p>
             <p class="message-body" v-if="this.download">
-                <a :href="download" target="_blank">click to download</a>
+                <a
+                    :href="download"
+                    :download="downloadFilename || undefined"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="message-attachment-link"
+                >
+                    <span v-if="downloadIsVCard">
+                        <i class="fas fa-address-card fa-fw" aria-hidden="true"></i>
+                        {{ downloadFilename || 'Contact card (.vcf)' }}
+                    </span>
+                    <span v-else>{{ downloadFilename || 'click to download' }}</span>
+                </a>
             </p>
-            <div class="d-flex flex-row-reverse text-end" v-if="this.message.direction=='outgoing'">
-                <div class="" >
-                    <i class="fa fa-regular fa-circle-check pl-4 end-0 mr-0 right-0" v-if="this.message.delivered" aria-hidden="true" title="Message Delivered"></i>                
-                    <i class="fa fa-regular fa-circle pl-4 end-0 mr-0 right-0" v-else-if="this.message.delivered == undefined" aria-hidden="true" title="No Status"></i>
-                    <i class="fa fa-regular fa-circle-xmark pl-4 end-0 mr-0 right-0" v-else aria-hidden="true" title="Message Failed to Send"></i>
+            <div class="d-flex flex-row-reverse text-end align-items-center gap-1" v-if="this.message.direction=='outgoing'">
+                <div class="">
+                    <i class="fa fa-regular fa-circle-check pl-4 end-0 mr-0 right-0" v-if="this.message.delivered === true" aria-hidden="true" title="Message Delivered"></i>
+                    <i class="fa fa-regular fa-circle pl-4 end-0 mr-0 right-0" v-else-if="this.message.delivered == undefined" aria-hidden="true" title="Delivery Pending"></i>
+                    <span v-else class="message-delivery-failed" role="status">
+                        <i class="fa fa-regular fa-circle-xmark" aria-hidden="true" title="Message Failed to Send"></i>
+                        Failed to send
+                    </span>
                 </div>
-                <span class="ts" :title="this.message.timestamp.format('MMM DD, YYYY h:mm')">{{ timestampText }} </span>
+                <span class="ts" :title="timestampText">{{ timestampText }} </span>
             </div>
             <div class="text-end" v-else>
-                <span class="ts" :title="this.message.timestamp.format('MMM DD, YYYY h:mm')">{{ timestampText }} </span>
+                <span class="ts" :title="timestampText">{{ timestampText }} </span>
             </div>
             
+        </div>
+        <div
+            v-if="reactions && reactions.length > 0"
+            class="message-reactions"
+            :class="this.message.direction"
+            role="group"
+            aria-label="Message reactions"
+        >
+            <span
+                v-for="r in reactions"
+                :key="r.emoji"
+                class="message-reaction-pill"
+                role="img"
+                :title="r.tooltip"
+                :aria-label="r.tooltip"
+            >
+                <span class="message-reaction-emoji">{{ r.emoji }}</span>
+                <span v-if="r.count > 1" class="message-reaction-count">{{ r.count }}</span>
+            </span>
         </div>
     </div>
 </template>
@@ -172,6 +235,8 @@ export default {
 .message-body {
     margin: 0;
     font-size: 1rem;
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
 }
 
 .message-body-inline-media {
@@ -180,6 +245,61 @@ export default {
     border-radius: 0.5em;
     max-height: 300px;
     background-color:white; /* This is for png transparency so the blue / orange message bubble doesn't ruin anything*/
+}
+
+.message-reactions {
+    clear: both;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem;
+    padding-top: 0.2rem;
+}
+
+.message-reactions.incoming {
+    justify-content: flex-start;
+    margin-left: 0.5rem;
+}
+
+.message-reactions.outgoing {
+    justify-content: flex-end;
+    margin-right: 0.75rem;
+}
+
+.message-reaction-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.2rem;
+    padding: 0.1rem 0.45rem;
+    border-radius: 999px;
+    background-color: #ffffff;
+    border: 1px solid #d7e3ee;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+    font-size: 0.85rem;
+    line-height: 1.2;
+    color: #2c3e50;
+}
+
+.message-reaction-count {
+    font-size: 0.75rem;
+    font-weight: 600;
+}
+
+.message-attachment-link {
+    color: inherit;
+    text-decoration: underline;
+}
+
+.message-delivery-failed {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    font-size: 0.74rem;
+    font-weight: 600;
+    color: #ffffff;
+    background-color: rgba(150, 20, 20, 0.85);
+    padding: 0.1rem 0.4rem;
+    border-radius: 0.25rem;
+    margin-left: 0.35rem;
 }
 
 /* MESSAGE STYLES */

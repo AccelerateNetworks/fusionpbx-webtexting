@@ -1,6 +1,8 @@
 <?php
 declare(strict_types=1);
 // require_once "app/webtexting/sse.php";
+require_once __DIR__ . '/KeywordAutoResponder.php';
+require_once __DIR__ . '/VoicemailAutoProvisioner.php';
 use Minishlink\WebPush\WebPush;
 use Minishlink\WebPush\Subscription;
 
@@ -9,12 +11,30 @@ final class Messages
 
     public static function IncomingSMS(string $from, string $to, string $body)
     {
+        $welcomeEmail = null;
         $destination = LocalNumber::Get($to);
+        if ($destination == null && class_exists('VoicemailAutoProvisioner')) {
+            $provisioned = VoicemailAutoProvisioner::tryAutoRegister($to, $from, $body);
+            if (is_array($provisioned) && ($provisioned['destination'] ?? null) instanceof LocalNumber) {
+                $destination = $provisioned['destination'];
+                $welcomeEmail = $provisioned['welcomeEmail'] ?? null;
+            }
+        }
         if ($destination == null) {
             return false;
         }
 
         Messages::_incoming($destination, $from, $to, $body, "text/plain", null);
+
+        // Dispatch welcome email AFTER the message is saved so slow SMTP never blocks persistence (#53)
+        if (is_array($welcomeEmail) && class_exists('VoicemailAutoProvisioner')) {
+            VoicemailAutoProvisioner::dispatchWelcomeEmail($welcomeEmail);
+        }
+
+        // Evaluate enabled domain Keyword Auto-Response rules (STOP/HELP/INFO/custom) on 1-on-1 inbound SMS (#56)
+        if (class_exists('KeywordAutoResponder')) {
+            KeywordAutoResponder::handleInboundSMS($destination, $from, $to, $body);
+        }
 
         return true;
     }
@@ -31,7 +51,15 @@ final class Messages
      */
     public static function IncomingMMS(string $from, string $to, array $attachments, array $filenames, array $additionalRecipients)
     {
+        $welcomeEmail = null;
         $destination = LocalNumber::Get($to);
+        if ($destination == null && class_exists('VoicemailAutoProvisioner')) {
+            $provisioned = VoicemailAutoProvisioner::tryAutoRegister($to, $from, '(Media message)');
+            if (is_array($provisioned) && ($provisioned['destination'] ?? null) instanceof LocalNumber) {
+                $destination = $provisioned['destination'];
+                $welcomeEmail = $provisioned['welcomeEmail'] ?? null;
+            }
+        }
         if ($destination == null) {
             return false;
         }
@@ -77,6 +105,10 @@ final class Messages
             $c->headers = array_merge($sharedHeaders, $c->headers);
 
             Messages::_incoming($destination, $from, $to, $c, "message/cpim", $groupUUID);
+        }
+
+        if (is_array($welcomeEmail) && class_exists('VoicemailAutoProvisioner')) {
+            VoicemailAutoProvisioner::dispatchWelcomeEmail($welcomeEmail);
         }
 
         return true;
@@ -200,7 +232,7 @@ final class Messages
         return $groupUUID;
     }
 
-    public static function findRecipients(string $domainUUID, string $extensionUUID, string $ourNumber, string $groupUUID): string
+    public static function findRecipients(string $domainUUID, string $extensionUUID, string $ourNumber, string $groupUUID): ?string
     {
         error_log("finding recipients for group:\ndomainUUID=" . $domainUUID . "\nextensionUUID=" . $extensionUUID . "\nourNumber=" . $ourNumber . "\ngroupUUID=" . $groupUUID . "\n");
         $sql = "SELECT members FROM webtexting_groups WHERE domain_uuid = :domain_uuid AND extension_uuid = :extension_uuid AND group_uuid = :group_uuid";
@@ -254,10 +286,10 @@ final class Messages
         $db->execute($sql, $parameters);
         unset($parameters);
 
-        // bump the relevant thread
-        $sql = "UPDATE webtexting_threads SET last_message = NOW() WHERE domain_uuid = :domain_uuid AND remote_number = :remote_number AND local_number= :local_number AND group_uuid IS NULL RETURNING *";
+        // bump the relevant thread (and auto-unarchive on new activity, #59/#92)
+        $sql = "UPDATE webtexting_threads SET last_message = NOW(), archived_at = NULL WHERE domain_uuid = :domain_uuid AND remote_number = :remote_number AND local_number= :local_number AND group_uuid IS NULL RETURNING *";
         if ($groupUUID != null) {
-            $sql = "UPDATE webtexting_threads SET last_message = NOW() WHERE domain_uuid = :domain_uuid AND group_uuid = :group_uuid AND local_number= :local_number RETURNING *";
+            $sql = "UPDATE webtexting_threads SET last_message = NOW(), archived_at = NULL WHERE domain_uuid = :domain_uuid AND group_uuid = :group_uuid AND local_number= :local_number RETURNING *";
             $parameters['group_uuid'] = $groupUUID;
         } else {
             $parameters['remote_number'] = $remote_number;
@@ -265,7 +297,9 @@ final class Messages
         $parameters['domain_uuid'] = $domainUUID;
         $parameters['local_number'] = $local_number;
         $thread = $db->select($sql, $parameters, 'row');
-        if (!$thread) {
+        $dbCode = isset($db->message['code']) ? (string) $db->message['code'] : '';
+        // Only insert when the UPDATE succeeded cleanly with 0 rows; never duplicate on SQL error (Fable MF4)
+        if (!$thread && ($dbCode === '' || $dbCode === '200')) {
             $sql = "INSERT INTO webtexting_threads (domain_uuid, remote_number, local_number, last_message) VALUES (:domain_uuid, :remote_number, :local_number, NOW())";
             if ($groupUUID != null) {
                 $sql = "INSERT INTO webtexting_threads (domain_uuid, group_uuid, local_number, last_message) VALUES (:domain_uuid, :group_uuid, :local_number, NOW())";
@@ -276,38 +310,51 @@ final class Messages
 
         return $messageUUID;
     }///
-    /* Update the delivery status of a message
+    /* Update the delivery status of a message.
+     * Matches on message_uuid scoped by domain_uuid or extension_uuid so shared numbers
+     * (where Save writes under LocalNumber::Get()->extensionUUID) still update reliably (#1).
      *
-     * @param string $messageUUID   the UUID of the message to update
-     * @param bool   $sentStatus    the new delivery status
-     * @param string $extensionUUID the extension UUID associated with the message
+     * @param string      $messageUUID the UUID of the message to update
+     * @param bool        $sentStatus  the new delivery status
+     * @param string      $scopeUUID   domain_uuid or extension_uuid for tenant scoping
+     * @param object|null $db          optional database handle for unit testing
      *
-     * @return bool true on success, false on failure
+     * @return array{statusCode: int, updated: bool, error?: string, messages?: mixed}
      */
-    public static function UpdateStatus(string $messageUUID, bool $sentStatus, string $extensionUUID)
+    public static function UpdateStatus(string $messageUUID, bool $sentStatus, string $scopeUUID, ?object $db = null)
     {
-        $database = new database;
-        $sql = "UPDATE webtexting_messages SET delivered = :delivered WHERE message_uuid = :message_uuid AND extension_uuid = :extension_uuid";
-        $parameters['delivered'] = $sentStatus;
-        $parameters['message_uuid'] = $messageUUID;
-        $parameters['extension_uuid'] = $extensionUUID;
-        if (!$database->execute($sql, $parameters)) {
-            unset($parameters);
+        $database = $db ?? new database;
+        $sql = "UPDATE webtexting_messages
+                SET delivered = :delivered::boolean
+                WHERE message_uuid = :message_uuid
+                  AND (domain_uuid = :scope_uuid OR extension_uuid = :scope_uuid)
+                RETURNING message_uuid";
+        $parameters = [
+            'delivered' => $sentStatus ? 'true' : 'false',
+            'message_uuid' => $messageUUID,
+            'scope_uuid' => $scopeUUID,
+        ];
+        $row = $database->select($sql, $parameters, 'row');
+        if ($row === false || !is_array($row) || empty($row['message_uuid'])) {
+            $errMsg = is_array($database->message ?? null) ? ($database->message['message'] ?? 'no matching row') : 'no matching row';
+            error_log("Messages::UpdateStatus failed for message_uuid={$messageUUID} scope={$scopeUUID}: {$errMsg}");
             return array(
-                "error" => "failed to update sms destination",
-                "messages" => $database->message,
+                "error" => "failed to update message delivery status",
+                "messages" => $database->message ?? null,
                 "statusCode" => 520,
+                "updated" => false,
             );
         }
         return array(
-            "messages" => $database->message,
+            "messages" => $database->message ?? null,
             "statusCode" => 200,
+            "updated" => true,
         );
     }
 
     private static function _sendWebPush(string $domainUUID, string $extensionUUID, string $from, string $to, string $body, ?string $groupUUID)
     {
-        $sql = "SELECT v_contacts.contact_name_given, v_contacts.contact_name_family FROM v_contact_phones, v_contacts WHERE v_contact_phones.phone_number = :number AND v_contact_phones.domain_uuid = :domain_uuid AND v_contacts.contact_uuid = v_contact_phones.contact_uuid LIMIT 1;";
+        $sql = "SELECT v_contacts.contact_name_given, v_contacts.contact_name_family FROM v_contact_phones, v_contacts WHERE v_contact_phones.domain_uuid = :domain_uuid AND v_contacts.contact_uuid = v_contact_phones.contact_uuid AND (v_contact_phones.phone_number = :number OR (regexp_replace(:number, '\D', '', 'g') <> '' AND regexp_replace(COALESCE(v_contact_phones.phone_country_code::text, '') || v_contact_phones.phone_number, '\D', '', 'g') = regexp_replace(:number, '\D', '', 'g')) OR (COALESCE(regexp_replace(v_contact_phones.phone_country_code::text, '\D', '', 'g'), '') IN ('', '1') AND length(regexp_replace(:number, '\D', '', 'g')) >= 10 AND length(regexp_replace(v_contact_phones.phone_number, '\D', '', 'g')) >= 10 AND right(regexp_replace(v_contact_phones.phone_number, '\D', '', 'g'), 10) = right(regexp_replace(:number, '\D', '', 'g'), 10))) ORDER BY (v_contact_phones.phone_number = :number) DESC, (regexp_replace(COALESCE(v_contact_phones.phone_country_code::text, '') || v_contact_phones.phone_number, '\D', '', 'g') = regexp_replace(:number, '\D', '', 'g')) DESC LIMIT 1;";
         $parameters['number'] = $from;
         $parameters['domain_uuid'] = $domainUUID;
         $database = new database;
@@ -316,16 +363,38 @@ final class Messages
 
         $displayName = $from;
         if ($contact) {
-            $displayName = $contact['contact_name_given'] . " " . $contact['contact_name_family'];
+            $contactName = trim(($contact['contact_name_given'] ?? '') . " " . ($contact['contact_name_family'] ?? ''));
+            if ($contactName !== '') {
+                $displayName = $contactName;
+            }
         }
+        if ($groupUUID !== null && $groupUUID !== '') {
+            $sql = "SELECT name FROM webtexting_groups WHERE domain_uuid = :domain_uuid AND extension_uuid = :extension_uuid AND group_uuid = :group_uuid LIMIT 1;";
+            $parameters['domain_uuid'] = $domainUUID;
+            $parameters['extension_uuid'] = $extensionUUID;
+            $parameters['group_uuid'] = $groupUUID;
+            $groupName = $database->select($sql, $parameters, 'column');
+            unset($parameters);
+            if (is_string($groupName) && trim($groupName) !== '') {
+                $displayName = trim($groupName) . ' (' . $displayName . ')';
+            }
+        }
+        $pushBody = function_exists('mb_substr') ? mb_substr($body, 0, 500) : substr($body, 0, 500);
         $payload = json_encode(
             [
                 "display_name" => $displayName,
                 "from" => $from,
                 "to" => $to,
-                "body" => $body
-            ]
+                "extension_uuid" => $extensionUUID,
+                "group_uuid" => $groupUUID,
+                "body" => $pushBody
+            ],
+            JSON_INVALID_UTF8_SUBSTITUTE
         );
+        if ($payload === false) {
+            error_log("failed to encode webpush payload");
+            return;
+        }
 
         $sql = "SELECT webtexting_clients.* FROM webtexting_clients, webtexting_subscriptions, v_extensions WHERE ";
         $sql .= "v_extensions.extension_uuid = :extension_uuid AND v_extensions.domain_uuid = :domain_uuid AND ";

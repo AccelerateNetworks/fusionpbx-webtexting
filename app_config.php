@@ -263,6 +263,18 @@ $apps[$x]['db'][$y]['fields'][$z]['type']['pgsql'] = "uuid";
 $apps[$x]['db'][$y]['fields'][$z]['type']['sqlite'] = "text";
 $apps[$x]['db'][$y]['fields'][$z]['type']['mysql'] = "char(36)";
 $apps[$x]['db'][$y]['fields'][$z]['description']['en-us'] = "stable per-thread identifier; DEFAULT uuid_generate_v4() + UNIQUE applied via raw PHP in app_defaults.php (not DSL-expressible)";
+$z++;
+$apps[$x]['db'][$y]['fields'][$z]['name'] = "archived_at";
+$apps[$x]['db'][$y]['fields'][$z]['type']['pgsql'] = "timestamptz";
+$apps[$x]['db'][$y]['fields'][$z]['type']['sqlite'] = "date";
+$apps[$x]['db'][$y]['fields'][$z]['type']['mysql'] = "timestamp";
+$apps[$x]['db'][$y]['fields'][$z]['description']['en-us'] = "timestamp when conversation was archived (NULL = active inbox)";
+$z++;
+$apps[$x]['db'][$y]['fields'][$z]['name'] = "deleted_at";
+$apps[$x]['db'][$y]['fields'][$z]['type']['pgsql'] = "timestamptz";
+$apps[$x]['db'][$y]['fields'][$z]['type']['sqlite'] = "date";
+$apps[$x]['db'][$y]['fields'][$z]['type']['mysql'] = "timestamp";
+$apps[$x]['db'][$y]['fields'][$z]['description']['en-us'] = "soft-delete watermark; messages at or before deleted_at are hidden across webtexting and backfill";
 
 //raw pgsql migrations (thread_uuid default/unique, webtexting_threads_last_seen,
 //webtexting_message_templates) live in app_defaults.php. this file is included by many

@@ -205,7 +205,18 @@ function RunSIPConnection(username: string, password: string, server: string, ow
     })
 
     window.addEventListener("beforeunload", (e: BeforeUnloadEvent) => {
-        registerer.unregister();
+        if (registerer) {
+            registerer.unregister();
+        }
+    });
+    emitter.on("document-unhidden", () => {
+        if (!state.connected && userAgent.transport && userAgent.transport.state !== TransportState.Connecting) {
+            backoff = 0;
+            userAgent.reconnect().catch((err) => {
+                console.log("[SIP.RunSIPConnection] resume reconnect failed:", err);
+                emitter.emit('web-socket-error', err);
+            });
+        }
     });
     console.log("[SIP.RunSIPConnection] Starting user agent...", userAgent);
     userAgent.start();

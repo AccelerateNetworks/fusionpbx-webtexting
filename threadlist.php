@@ -138,7 +138,7 @@ foreach ($threads as $thread) {
         $frontendOpts[$z]['groupMembers'] = explode(",", $group['members']);
         $member_index = 0;
         foreach ($group_members as $member) {
-            $sql = "SELECT v_contacts.contact_uuid, v_contacts.contact_organization, v_contacts.contact_name_given, v_contacts.contact_name_middle, v_contacts.contact_name_family, v_contacts.contact_nickname, v_contacts.contact_title, v_contacts.contact_role FROM v_contact_phones, v_contacts WHERE v_contact_phones.phone_number = :number AND v_contact_phones.domain_uuid = :domain_uuid AND v_contacts.contact_uuid = v_contact_phones.contact_uuid LIMIT 1;";
+            $sql = "SELECT v_contacts.contact_uuid, v_contacts.contact_organization, v_contacts.contact_name_given, v_contacts.contact_name_middle, v_contacts.contact_name_family, v_contacts.contact_nickname, v_contacts.contact_title, v_contacts.contact_role FROM v_contact_phones, v_contacts WHERE v_contact_phones.domain_uuid = :domain_uuid AND v_contacts.contact_uuid = v_contact_phones.contact_uuid AND (v_contact_phones.phone_number = :number OR (regexp_replace(:number, '\D', '', 'g') <> '' AND regexp_replace(COALESCE(v_contact_phones.phone_country_code::text, '') || v_contact_phones.phone_number, '\D', '', 'g') = regexp_replace(:number, '\D', '', 'g')) OR (COALESCE(regexp_replace(v_contact_phones.phone_country_code::text, '\D', '', 'g'), '') IN ('', '1') AND length(regexp_replace(:number, '\D', '', 'g')) >= 10 AND length(regexp_replace(v_contact_phones.phone_number, '\D', '', 'g')) >= 10 AND right(regexp_replace(v_contact_phones.phone_number, '\D', '', 'g'), 10) = right(regexp_replace(:number, '\D', '', 'g'), 10))) ORDER BY (v_contact_phones.phone_number = :number) DESC, (regexp_replace(COALESCE(v_contact_phones.phone_country_code::text, '') || v_contact_phones.phone_number, '\D', '', 'g') = regexp_replace(:number, '\D', '', 'g')) DESC LIMIT 1;";
             $parameters['number'] = $member;
             $parameters['domain_uuid'] = $domain_uuid;
             $contact = $database->select($sql, $parameters, 'row');
@@ -182,7 +182,7 @@ foreach ($threads as $thread) {
         $display_name = $number;
         $thread_preview_opts[$z]['displayName'] = $display_name;
         //the following logic would have to be executed 
-        $sql = "SELECT v_contacts.contact_uuid, v_contacts.contact_organization, v_contacts.contact_name_given, v_contacts.contact_name_middle, v_contacts.contact_name_family, v_contacts.contact_nickname, v_contacts.contact_title, v_contacts.contact_role FROM v_contact_phones, v_contacts WHERE v_contact_phones.phone_number = :number AND v_contact_phones.domain_uuid = :domain_uuid AND v_contacts.contact_uuid = v_contact_phones.contact_uuid LIMIT 1;";
+        $sql = "SELECT v_contacts.contact_uuid, v_contacts.contact_organization, v_contacts.contact_name_given, v_contacts.contact_name_middle, v_contacts.contact_name_family, v_contacts.contact_nickname, v_contacts.contact_title, v_contacts.contact_role FROM v_contact_phones, v_contacts WHERE v_contact_phones.domain_uuid = :domain_uuid AND v_contacts.contact_uuid = v_contact_phones.contact_uuid AND (v_contact_phones.phone_number = :number OR (regexp_replace(:number, '\D', '', 'g') <> '' AND regexp_replace(COALESCE(v_contact_phones.phone_country_code::text, '') || v_contact_phones.phone_number, '\D', '', 'g') = regexp_replace(:number, '\D', '', 'g')) OR (COALESCE(regexp_replace(v_contact_phones.phone_country_code::text, '\D', '', 'g'), '') IN ('', '1') AND length(regexp_replace(:number, '\D', '', 'g')) >= 10 AND length(regexp_replace(v_contact_phones.phone_number, '\D', '', 'g')) >= 10 AND right(regexp_replace(v_contact_phones.phone_number, '\D', '', 'g'), 10) = right(regexp_replace(:number, '\D', '', 'g'), 10))) ORDER BY (v_contact_phones.phone_number = :number) DESC, (regexp_replace(COALESCE(v_contact_phones.phone_country_code::text, '') || v_contact_phones.phone_number, '\D', '', 'g') = regexp_replace(:number, '\D', '', 'g')) DESC LIMIT 1;";
         $parameters['number'] = $number;
         $parameters['domain_uuid'] = $domain_uuid;
         $contact = $database->select($sql, $parameters, 'row');
@@ -279,13 +279,13 @@ require_once "footer.php";
 <link rel="stylesheet" href="src/footer.css" />
 <form method='post' action='group-rename.php' value="rename-group">
     <input type="hidden" name="action" value="group_name_change" />
-    <input type="hidden" name="extension_uuid" value="<?php echo $extension['extension_uuid']; ?>" />
-    <input type="hidden" name="group" value="<?php echo $_GET['group']; ?>" />
+    <input type="hidden" name="extension_uuid" value="<?php echo htmlspecialchars($extension['extension_uuid'] ?? '', ENT_QUOTES, 'UTF-8'); ?>" />
+    <input type="hidden" id="rename-group-uuid" name="group" value="<?php echo htmlspecialchars($_GET['group'] ?? '', ENT_QUOTES, 'UTF-8'); ?>" />
     <div id='modal-rename-group' class='modal-window'>
         <div>
             <span title="" class='modal-close' onclick="modal_close(); ">&times</span>
-            <span class='modal-message'>New name: <input type="text" name="name" class="form-control"
-                    placeholder="My besties" /></span>
+            <span class='modal-message'>New name: <input type="text" id="rename-group-name" name="name" class="form-control"
+                    placeholder="My besties" value="" /></span>
             <span class='modal-actions'>
                 <button type='button' alt='Cancel' title='Cancel' onclick='modal_close();' class='btn btn-default'><span
                         class='fas fa-times fa-fw'></span><span class='button-label never pad'>Cancel</span></button>
@@ -297,6 +297,21 @@ require_once "footer.php";
     </div>
     <input type='hidden' name='key_uuid' id='key_uuid' />
 </form>
+
+<div id='modal-ios-notifications' class='modal-window'>
+    <div>
+        <span title="" class='modal-close' onclick="modal_close();">&times;</span>
+        <span class='modal-title'>Enable Notifications on iOS</span>
+        <span class='modal-message'>To enable notifications on iOS, you will need to open WebTexting as a home screen app, <a href="https://acceleratenetworks.com/Phones/WebTexting#addhomescreen" target="_blank" rel="noopener noreferrer">here</a> is a guide you can use.</span>
+        <span class='modal-actions'>
+            <button type='button' alt='Close' title='Close' onclick='modal_close();' class='btn btn-default'><span
+                    class='fas fa-times fa-fw'></span><span class='button-label never pad'>Close</span></button>
+            <a href="https://acceleratenetworks.com/Phones/WebTexting#addhomescreen" target="_blank" rel="noopener noreferrer"
+                onclick="modal_close();" class='btn btn-default' style='float: right; margin-left: 15px'><span
+                    class='fas fa-external-link-alt fa-fw'></span><span class='button-label never pad'>Open Guide</span></a>
+        </span>
+    </div>
+</div>
 
 <script type="text/javascript">
 window.notification_data =

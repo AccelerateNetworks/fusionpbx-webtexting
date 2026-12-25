@@ -1,52 +1,80 @@
 <script lang="ts">
 import { emitter } from '../../lib/global';
-//TODO: add an Unsearch button to 
+import { normalizeSearchQuery } from '../../lib/phoneSearch';
 
-export default{
-    name:"ThreadSearch",
-    props:{
+const SEARCH_DEBOUNCE_MS = 250;
+
+export default {
+    name: "ThreadSearch",
+    props: {
         searchingThreads: Boolean,
     },
-    methods:{
-        threadSearch(searchString: String){
-            //this is where we fire off the search function flow
-            //sanitize input
-            //call to backfillPreviews.ts
-            //backfillPreviews should return it's data to ThreadList tho.
-            if(searchString.length >2){
-               emitter.emit("thread-search-request",searchString),500;
+    methods: {
+        threadSearch(rawSearch: string) {
+            if (this.debounceTimer) {
+                clearTimeout(this.debounceTimer);
+                this.debounceTimer = null;
             }
-            else{
-                //console.log("ThreadSearch PDL emergency release valve");
+            const normalized = normalizeSearchQuery(rawSearch);
+            if (normalized.length > 2) {
+                // Enter loading state immediately so "No conversations found" does not flash during the 250ms debounce
+                emitter.emit("previews-loading");
+                this.debounceTimer = setTimeout(() => {
+                    this.debounceTimer = null;
+                    emitter.emit("thread-search-request", normalized);
+                }, SEARCH_DEBOUNCE_MS);
+            } else {
                 emitter.emit("previews-done-loading");
             }
+        },
+        clearSearch() {
+            this.searchString = '';
+        },
+    },
+    data() {
+        return {
+            searchString: '',
+            debounceTimer: null as ReturnType<typeof setTimeout> | null,
+        };
+    },
+    watch: {
+        searchString(newString: string) {
+            const trimmed = newString.trim();
+            emitter.emit("update-filter-string", trimmed);
+            this.threadSearch(trimmed);
+        },
+    },
+    beforeUnmount() {
+        if (this.debounceTimer) {
+            clearTimeout(this.debounceTimer);
+            this.debounceTimer = null;
         }
     },
-    data(){
-        let searchString='';
-        return {searchString}
-    },
-    watch:{
-        searchString(newString, oldString){
-            newString = newString.trim();
-            this.threadSearch(newString);
-            emitter.emit("update-filter-string",newString);
-        }
-    },
-}
+};
 </script>
-    <template>
-        <div id="THREAD_SEARCH">
-            <div class="thread-search-container ">
-                <div class="input-icons">
-                <!-- <span class='thread-search-message'>Enter contact name: -->
-                    <i class="fa fa-search icon"></i>
-                    <input class="input" type="text" v-model="searchString" id="thread-search-number" name="thread-search-number" placeholder="Search contacts" />
-                    <!--  </span>
-               <label for="thread-search-number">Outbound Number must include Country Code and Area Code:</label> -->
-            </div>
+<template>
+    <div id="THREAD_SEARCH">
+        <div class="thread-search-container">
+            <div class="input-icons">
+                <i class="fa fa-search icon"></i>
+                <input
+                    class="input"
+                    type="text"
+                    v-model="searchString"
+                    id="thread-search-number"
+                    name="thread-search-number"
+                    placeholder="Search contacts or numbers"
+                />
+                <button
+                    v-if="searchString.length > 0"
+                    type="button"
+                    class="clear-search-btn"
+                    aria-label="Clear search"
+                    @click="clearSearch"
+                >&times;</button>
             </div>
         </div>
+    </div>
 </template>
 <style scoped>
 #THREAD_SEARCH{
@@ -63,16 +91,36 @@ export default{
     border-radius:0.5rem;
     width:100%;
     margin-right:0;
-    padding-left:1.5rem; 
+    padding-left:1.5rem;
+    padding-right:1.5rem;
     border:none;
 }
 .input-icons {
+    position: relative;
     width: 100%;
     margin-bottom: 5px;
 }
 
 .input-icons i {
     position: absolute;
+}
+
+.clear-search-btn {
+    position: absolute;
+    right: 0.35rem;
+    top: 50%;
+    transform: translateY(-50%);
+    border: none;
+    background: transparent;
+    color: grey;
+    font-size: 1rem;
+    line-height: 1;
+    cursor: pointer;
+    padding: 0 0.25rem;
+}
+
+.clear-search-btn:hover {
+    color: #333;
 }
 
 .icon {

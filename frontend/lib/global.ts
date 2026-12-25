@@ -3,6 +3,7 @@ import { reactive } from 'vue'
 import { CPIM } from './CPIM';
 import mitt from 'mitt';
 import { v4 as uuidv4 } from 'uuid';
+import { parseUtcTimestamp, toIsoUtcTimestamp } from './timestamps';
 
 type ConversationData = Record<string, Array<MessageData>>;
 type ThreadChangePayload = {
@@ -52,6 +53,7 @@ type ThreadPreviewData = {
     contactEditLink?: string,
     groupMembers?: Array<string>,
     threadUUID?: string,
+    archived?: boolean,
 }
 type ThreadPreviewConstructorArgs = {
     displayName: string
@@ -60,6 +62,7 @@ type ThreadPreviewConstructorArgs = {
     timestamp: string,
     remoteNumber: string,
     ownNumber: string,
+    archived?: boolean,
 }
 //what do we do when we need to add a thread to threadlist
 type GlobalState = {
@@ -70,7 +73,9 @@ type GlobalState = {
     previews: PreviewData,
     page: number,
     oldestMessage: string,
-    polling: boolean
+    polling: boolean,
+    nowTick: number,
+    activeView: 'active' | 'archived'
 };
 const QUERY_LIMIT = 20;  //this limits the number of threadpreview results per load request
 type PreviewData = Map<string, ThreadPreviewData>;
@@ -84,10 +89,22 @@ const state = reactive<GlobalState>({
     previews: new Map<string, ThreadPreviewData>(),
     page: 0,
     oldestMessage: null,
-    polling: false
+    polling: false,
+    nowTick: Date.now(),
+    activeView: 'active'
 });
 
 const emitter = mitt();
+function normalizeDeliveredStatus(raw: unknown): boolean | undefined {
+    if (raw === true || raw === 't' || raw === 'true' || raw === 1) {
+        return true;
+    }
+    if (raw === false || raw === 'f' || raw === 'false' || raw === 0) {
+        return false;
+    }
+    return undefined;
+}
+
 // add handling for 'do not add' fail case key from SIP.ts
 function updateMessageStatus(key: string, id: string, status: boolean): MessageSuccessPayload {
     console.log("trying to update message with key: " + key + " to status: " + status);
@@ -158,14 +175,18 @@ function addThread(key: string, message?: MessageData) {
         //console.log(`[Global.addThread] Adding conversation with message ${message}`)
 
         //this is where we add a ThreadPreview for a new outgoing message
-        //TODO: refactor to allow MMS messages on new message
-        if (message.direction === 'outgoing' && message.extensionUUID) {
+        const cpimGroupUUID = message.cpim?.headers?.['Group-UUID'] || message.cpim?.headers?.['group-uuid'];
+        if (cpimGroupUUID) {
+            // Group threads are keyed by group_uuid and loaded via loadPreviews();
+            // never create a ghost 1:1 preview keyed on message.to with a &number= link (#97).
+        }
+        else if (message.direction === 'outgoing' && message.extensionUUID) {
             const newConversationLink: string = `thread.php?extension_uuid=${message.extensionUUID}&number=${message.to}`;
             const newOutgoingPreview: ThreadPreviewConstructorArgs = {
                 displayName: message.to,
-                bodyPreview: message.body,
+                bodyPreview: message.contentType === 'message/cpim' ? 'New MMS Message' : (message.body ?? ''),
                 link: newConversationLink,
-                timestamp: message.timestamp.toISOString(true),
+                timestamp: toIsoUtcTimestamp(message.timestamp),
                 remoteNumber: message.to,
                 ownNumber: message.from,
 
@@ -177,11 +198,11 @@ function addThread(key: string, message?: MessageData) {
             const newConversationLink: string = `thread.php?extension_uuid=${message.extensionUUID}&number=${message.from}`;
             const newIncomingPreview: ThreadPreviewConstructorArgs = {
                 displayName: message.from,
-                bodyPreview: message.body,
+                bodyPreview: message.contentType === 'message/cpim' ? 'New MMS Message' : (message.body ?? ''),
                 link: newConversationLink,
-                timestamp: message.timestamp.toISOString(true),
+                timestamp: toIsoUtcTimestamp(message.timestamp),
                 remoteNumber: message.from,
-                ownNumber: message.to,
+                ownNumber: message.to || '',
             }
             addTempPreview(newIncomingPreview);
         }
@@ -245,17 +266,19 @@ function updatePageNumber() {
     return state.page;
 }
 function updateOldestMessage(newOldestTimestamp: string) {
+    const parsedNew = parseUtcTimestamp(newOldestTimestamp);
+    if (!parsedNew) {
+        return state.oldestMessage;
+    }
     if (state.oldestMessage) {
-        //cast to numbers for this comparison
-        if (Date.parse(newOldestTimestamp) < Date.parse(state.oldestMessage)) {
+        const parsedOld = parseUtcTimestamp(state.oldestMessage);
+        if (!parsedOld || parsedNew.valueOf() < parsedOld.valueOf()) {
             state.oldestMessage = newOldestTimestamp;
         }
     }
     else {
         state.oldestMessage = newOldestTimestamp;
     }
-    //console.log(newOldestTimestamp)
-    //console.log(state.oldestMessage)
     return state.oldestMessage;
 }
 function updateCurrentSessionStartTime(newTimestamp: string) {
@@ -264,4 +287,4 @@ function updateCurrentSessionStartTime(newTimestamp: string) {
     return state.currentSessionStartTime;
 }
 
-export { state, emitter, QUERY_LIMIT, MessageData, GlobalState, ThreadChangePayload, MenuChangePayload, addMessage, addPreview, updatePageNumber, ThreadPreviewData, updateMessageStatus, MessageSuccessPayload, updateCurrentSessionStartTime }
+export { state, emitter, QUERY_LIMIT, MessageData, GlobalState, ThreadChangePayload, MenuChangePayload, addMessage, addPreview, updatePageNumber, ThreadPreviewData, updateMessageStatus, normalizeDeliveredStatus, MessageSuccessPayload, updateCurrentSessionStartTime }
