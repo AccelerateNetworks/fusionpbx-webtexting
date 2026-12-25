@@ -755,9 +755,150 @@ $inboundSrc = file_get_contents(__DIR__ . '/../inbound-hook.php');
 $assertSame(true, str_contains($inboundSrc, "\$allowedProviders = ['accelerate-networks']"), '#56 inbound-hook.php enforces explicit provider allowlist');
 $assertSame(true, str_contains($inboundSrc, '/\\A[A-Za-z0-9_-]+\\z/'), '#56 inbound-hook.php uses \\A..\\z anchor (no trailing newline bypass)');
 
+// ---- ScheduledMessageHelper (#57) ----
+require_once __DIR__ . '/../src/ScheduledMessageHelper.php';
+
+$nowFixed = 1766678400; // 2025-12-25T16:00:00Z
+$assertSame(true, ScheduledMessageHelper::isValidUuid('550e8400-e29b-41d4-a716-446655440000'), '#57 valid UUID accepted');
+$assertSame(false, ScheduledMessageHelper::isValidUuid('not-a-uuid'), '#57 invalid UUID rejected');
+
+$tPast = ScheduledMessageHelper::parseScheduledAt('2025-12-25T16:00:30Z', $nowFixed);
+$assertSame(false, $tPast['ok'], '#57 rejects time < 60s in the future');
+$tNoTz = ScheduledMessageHelper::parseScheduledAt('2025-12-25T18:00:00', $nowFixed);
+$assertSame(false, $tNoTz['ok'], '#57 rejects timestamp without timezone offset');
+$tTooFar = ScheduledMessageHelper::parseScheduledAt('2027-01-10T16:00:00Z', $nowFixed);
+$assertSame(false, $tTooFar['ok'], '#57 rejects timestamp > 365 days in the future');
+$tValidOffset = ScheduledMessageHelper::parseScheduledAt('2025-12-25T10:00:00-08:00', $nowFixed);
+$assertSame(true, $tValidOffset['ok'], '#57 accepts explicit offset timestamp in future');
+$assertSame('2025-12-25T18:00:00Z', $tValidOffset['utc'] ?? null, '#57 converts offset timestamp to UTC');
+
+$valOk = ScheduledMessageHelper::validateCreatePayload([
+    'remote_number' => '(425) 555-0199',
+    'message' => '  Reminder: appointment tomorrow at 10am  ',
+    'scheduled_at' => '2025-12-25T18:00:00Z',
+], '(206) 555-0100', $nowFixed);
+$assertSame(true, $valOk['ok'], '#57 valid 1-on-1 payload accepted');
+$assertSame('12065550100', $valOk['local_number'] ?? null, '#57 canonicalizes local_number');
+$assertSame('14255550199', $valOk['remote_number'] ?? null, '#57 canonicalizes remote_number');
+$assertSame('Reminder: appointment tomorrow at 10am', $valOk['message'] ?? null, '#57 trims message');
+
+$valAlpha = ScheduledMessageHelper::validateCreatePayload([
+    'remote_number' => 'abc',
+    'message' => 'Bad recipient',
+    'scheduled_at' => '2025-12-25T18:00:00Z',
+], '12065550100', $nowFixed);
+$assertSame(false, $valAlpha['ok'], '#57 rejects non-numeric recipient abc');
+
+$valMaxOk = ScheduledMessageHelper::validateCreatePayload([
+    'remote_number' => '14255550199',
+    'message' => str_repeat('a', 1600),
+    'scheduled_at' => '2025-12-25T18:00:00Z',
+], '12065550100', $nowFixed);
+$assertSame(true, $valMaxOk['ok'], '#57 accepts exact 1600-char boundary');
+
+$valGroup = ScheduledMessageHelper::validateCreatePayload([
+    'remote_number' => '14255550199',
+    'group_uuid' => '550e8400-e29b-41d4-a716-446655440000',
+    'message' => 'Hello group',
+    'scheduled_at' => '2025-12-25T18:00:00Z',
+], '12065550100', $nowFixed);
+$assertSame(false, $valGroup['ok'], '#57 rejects group_uuid cleanly');
+
+$valSelf = ScheduledMessageHelper::validateCreatePayload([
+    'remote_number' => '12065550100',
+    'message' => 'Self test',
+    'scheduled_at' => '2025-12-25T18:00:00Z',
+], '12065550100', $nowFixed);
+$assertSame(false, $valSelf['ok'], '#57 rejects scheduling to own number');
+
+$valLong = ScheduledMessageHelper::validateCreatePayload([
+    'remote_number' => '14255550199',
+    'message' => str_repeat('a', 1601),
+    'scheduled_at' => '2025-12-25T18:00:00Z',
+], '12065550100', $nowFixed);
+$assertSame(false, $valLong['ok'], '#57 rejects message > 1600 chars');
+
+$claimSql = ScheduledMessageHelper::claimNextDueMessageSql();
+$assertSame(true, str_contains($claimSql, 'LIMIT 1'), '#57 claim query claims one row per iteration');
+$assertSame(true, str_contains($claimSql, 'FOR UPDATE SKIP LOCKED'), '#57 claim query uses FOR UPDATE SKIP LOCKED');
+$assertSame(true, str_contains($claimSql, "SET status = 'processing'"), '#57 claim query marks rows processing');
+$stuckSql = ScheduledMessageHelper::markStuckProcessingFailedSql(15);
+$assertSame(true, str_contains($stuckSql, "SET status = 'failed'"), '#57 stuck processing query marks failed (never re-queues pending)');
+
+$schedRow = [
+    'scheduled_message_uuid' => '550e8400-e29b-41d4-a716-446655440001',
+    'domain_uuid' => 'dom-1',
+    'extension_uuid' => 'ext-1',
+    'local_number' => '12065550100',
+    'remote_number' => '14255550199',
+    'message' => 'Scheduled hello',
+];
+$ownerOk = static fn(string $dom, string $ext, string $num): bool => $dom === 'dom-1' && $ext === 'ext-1' && $num === '12065550100';
+$procStatuses = [];
+$procOk = ScheduledMessageHelper::processClaimedRow(
+    $schedRow,
+    static fn(string $from, string $to, string $body): string => json_encode(['statusCode' => 200, 'ReasonPhrase' => 'OK']),
+    static fn() => 'saved-ok',
+    static function (string $uuid, bool $ok, string $dom) use (&$procStatuses): void {
+        $procStatuses[] = [$ok, $dom];
+    },
+    null,
+    $ownerOk
+);
+$assertSame('sent', $procOk['status'], '#57 processClaimedRow returns sent on 200');
+$assertSame([[true, 'dom-1']], $procStatuses, '#57 processClaimedRow calls updateStatus with (uuid, true, domainUUID)');
+
+// Ownership re-check fails cleanly if number was reassigned to another tenant/extension
+$reassignedSent = 0;
+$procReassigned = ScheduledMessageHelper::processClaimedRow(
+    $schedRow,
+    static function () use (&$reassignedSent): string { $reassignedSent++; return json_encode(['statusCode' => 200]); },
+    static fn() => 'saved-ok',
+    static fn() => null,
+    null,
+    static fn(): bool => false
+);
+$assertSame('failed', $procReassigned['status'], '#57 reassigned number fails without sending');
+$assertSame(0, $reassignedSent, '#57 reassigned number never invokes carrier sender');
+
+$procFail = ScheduledMessageHelper::processClaimedRow(
+    $schedRow,
+    static fn(): string => json_encode(['statusCode' => 502, 'ReasonPhrase' => 'Bad Gateway']),
+    static fn() => 'saved-ok',
+    static function (string $uuid, bool $ok, string $dom) use (&$procStatuses): void {
+        $procStatuses[] = [$ok, $dom];
+    },
+    null,
+    $ownerOk
+);
+$assertSame('failed', $procFail['status'], '#57 processClaimedRow returns failed on 502');
+$assertSame(false, $procStatuses[1][0], '#57 processClaimedRow updates message status to false on 502');
+
+$procThrow = ScheduledMessageHelper::processClaimedRow(
+    $schedRow,
+    static function (): string { throw new \RuntimeException('boom'); },
+    static fn() => 'saved-ok',
+    static function (string $uuid, bool $ok, string $dom) use (&$procStatuses): void {
+        $procStatuses[] = [$ok, $dom];
+    },
+    null,
+    $ownerOk
+);
+$assertSame('failed', $procThrow['status'], '#57 processClaimedRow catches thrown sender exception cleanly');
+$assertSame(false, $procStatuses[2][0], '#57 processClaimedRow updates message status to false on exception');
+
+$workerSrc = file_get_contents(__DIR__ . '/../scripts/process-scheduled-messages.php');
+$assertSame(true, str_contains($workerSrc, "PHP_SAPI !== 'cli'"), '#57 worker enforces CLI-only execution');
+$assertSame(true, str_contains($workerSrc, 'dirname(__DIR__, 3)'), '#57 worker resolves FusionPBX root explicitly for CLI');
+$assertSame(true, str_contains($workerSrc, "AND status = 'processing'"), '#57 worker guards final status UPDATE with AND status = processing');
+
+$endpointSrc = file_get_contents(__DIR__ . '/../scheduled-messages.php');
+$assertSame(true, str_contains($endpointSrc, "stripos(\$contentType, 'application/json')"), '#57 endpoint enforces application/json Content-Type on POST');
+$assertSame(true, str_contains($endpointSrc, 'utcIsoColumnExpr'), '#57 endpoint emits UTC ISO-8601 scheduled_at from SQL');
+
 if ($failures > 0) {
     fwrite(STDERR, sprintf("FAILED: %d failures, %d passed\n", $failures, $passed));
     exit(1);
 }
 
-echo sprintf("OK: %d Canonical + AdminRouting + MessageSearch + ThreadLifecycle + EmailReply + UploadHelper + Dashboard + OutboundDelivery + KeywordAutoResponder assertions passed (PHP %s)\n", $passed, PHP_VERSION);
+echo sprintf("OK: %d Canonical + AdminRouting + MessageSearch + ThreadLifecycle + EmailReply + UploadHelper + Dashboard + OutboundDelivery + KeywordAutoResponder + ScheduledMessages assertions passed (PHP %s)\n", $passed, PHP_VERSION);

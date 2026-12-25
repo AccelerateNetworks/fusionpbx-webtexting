@@ -11,6 +11,17 @@ import { saveDraft, loadDraft, clearDraft } from "../../lib/drafts";
 import { isTemplateEnabled } from "../../lib/loadTemplates";
 import { isKeywordAutoResponseType } from "../../lib/keywordTemplates";
 import {
+  ScheduledMessage,
+  defaultScheduleInputValue,
+  presetInOneHour,
+  presetTomorrowMorning,
+  localDateTimeToUtcIso,
+  formatScheduledDisplayTime,
+  fetchScheduledMessages,
+  createScheduledMessage,
+  cancelScheduledMessage,
+} from "../../lib/scheduledMessages";
+import {
   buildVCard30,
   ContactCardProfile,
   emptyContactCard,
@@ -66,6 +77,15 @@ export default {
     vcardPanelOpen: boolean;
     vcardError: string;
     vcardForm: ContactCardProfile;
+    schedulePanelOpen: boolean;
+    scheduleDateTime: string;
+    scheduleError: string;
+    scheduleQueueError: string;
+    scheduleSuccess: string;
+    scheduleSubmitting: boolean;
+    scheduledMessages: ScheduledMessage[];
+    _scheduledRequestSeq: number;
+    _scheduledDueTimer: ReturnType<typeof setTimeout> | null;
     _windowClickHandler: ((event: MouseEvent) => void) | null;
     _windowKeydownHandler: ((event: KeyboardEvent) => void) | null;
     _handlers: Record<string, any>;
@@ -82,6 +102,15 @@ export default {
       vcardPanelOpen: false,
       vcardError: "",
       vcardForm: emptyContactCard(),
+      schedulePanelOpen: false,
+      scheduleDateTime: defaultScheduleInputValue(),
+      scheduleError: "",
+      scheduleQueueError: "",
+      scheduleSuccess: "",
+      scheduleSubmitting: false,
+      scheduledMessages: [],
+      _scheduledRequestSeq: 0,
+      _scheduledDueTimer: null,
       _windowClickHandler: null,
       _windowKeydownHandler: null,
       _handlers: {},
@@ -98,6 +127,9 @@ export default {
     effectiveExtensionUUID(): string {
       return this.extensionUUID || (this.$route?.query?.extension_uuid as string) || "";
     },
+    canScheduleCurrentConversation(): boolean {
+      return this.location === "Conversation" && !this.groupUUID && Boolean(this.remoteNumber);
+    },
   },
   watch: {
     draftConversationKey(newKey: string, oldKey: string) {
@@ -108,11 +140,21 @@ export default {
       this.vcardPanelOpen = false;
       this.vcardError = "";
       this.vcardForm = emptyContactCard(this.ownNumber || "");
+      this.schedulePanelOpen = false;
+      this.scheduleError = "";
+      this.scheduleQueueError = "";
+      this.scheduleSuccess = "";
+      this.scheduledMessages = [];
+      this.clearScheduledDueTimer();
+      this._scheduledRequestSeq++;
       this._switchingConversation = true;
       this.enteredText = newKey ? loadDraft(this.effectiveExtensionUUID, newKey) : "";
       this.$nextTick(() => {
         this._switchingConversation = false;
       });
+      if (this.canScheduleCurrentConversation) {
+        this.refreshScheduledMessages();
+      }
     },
     enteredText(newVal: string) {
       if (this._switchingConversation || !this.draftConversationKey) {
@@ -437,6 +479,174 @@ export default {
     isVCardPending(attachment: PendingAttachment): boolean {
       return isVCardAttachment(attachment?.file?.type, attachment?.file?.name);
     },
+    formatScheduledTime(isoUtc: string): string {
+      return formatScheduledDisplayTime(isoUtc);
+    },
+    toggleSchedulePanel() {
+      if (this.schedulePanelOpen) {
+        this.closeSchedulePanel(false);
+        return;
+      }
+      this.vcardPanelOpen = false;
+      this.vcardError = "";
+      this.scheduleError = "";
+      this.scheduleSuccess = "";
+      this.scheduleDateTime = defaultScheduleInputValue();
+      this.schedulePanelOpen = true;
+      this.refreshScheduledMessages();
+    },
+    closeSchedulePanel(restoreFocus = false) {
+      this.schedulePanelOpen = false;
+      this.scheduleError = "";
+      if (restoreFocus) {
+        this.$nextTick(() => {
+          const btn = this.$refs.scheduleButton as HTMLButtonElement | undefined;
+          if (btn && typeof btn.focus === "function") {
+            btn.focus();
+          }
+        });
+      }
+    },
+    applySchedulePreset(kind: "oneHour" | "tomorrowMorning") {
+      this.scheduleDateTime = kind === "oneHour" ? presetInOneHour() : presetTomorrowMorning();
+      this.scheduleError = "";
+    },
+    clearScheduledDueTimer() {
+      if (this._scheduledDueTimer !== null) {
+        clearTimeout(this._scheduledDueTimer);
+        this._scheduledDueTimer = null;
+      }
+    },
+    armScheduledDueTimer() {
+      this.clearScheduledDueTimer();
+      const pending = this.scheduledMessages.filter((m) => m.status === "pending");
+      if (pending.length === 0) {
+        return;
+      }
+      let earliestMs = Infinity;
+      for (const item of pending) {
+        const ms = new Date(item.scheduled_at).getTime();
+        if (!Number.isNaN(ms) && ms < earliestMs) {
+          earliestMs = ms;
+        }
+      }
+      if (!Number.isFinite(earliestMs)) {
+        return;
+      }
+      // Refresh 15s after the earliest pending item becomes due (clamped to [15s, 1h]) so sent items clear out.
+      const delayMs = Math.min(3600_000, Math.max(15_000, earliestMs - Date.now() + 15_000));
+      this._scheduledDueTimer = setTimeout(() => {
+        this._scheduledDueTimer = null;
+        this.refreshScheduledMessages();
+      }, delayMs);
+    },
+    async refreshScheduledMessages() {
+      if (!this.canScheduleCurrentConversation || !this.effectiveExtensionUUID || !this.remoteNumber) {
+        this.scheduledMessages = [];
+        this.clearScheduledDueTimer();
+        return;
+      }
+      const seq = ++this._scheduledRequestSeq;
+      const res = await fetchScheduledMessages(this.effectiveExtensionUUID, this.remoteNumber);
+      if (seq !== this._scheduledRequestSeq) {
+        return;
+      }
+      if (res.ok) {
+        this.scheduledMessages = res.items;
+        this.armScheduledDueTimer();
+      }
+    },
+    async submitScheduledMessage() {
+      if (this.scheduleSubmitting) {
+        return;
+      }
+      this.scheduleError = "";
+      this.scheduleQueueError = "";
+      this.scheduleSuccess = "";
+      if (!this.canScheduleCurrentConversation) {
+        this.scheduleError = "Scheduled messages currently support 1-on-1 SMS conversations only.";
+        return;
+      }
+      if (this.pendingAttachments.length > 0) {
+        this.scheduleError = "Scheduled messages support text-only SMS (remove attachments to schedule).";
+        return;
+      }
+      const body = this.enteredText.trim();
+      if (!body) {
+        this.scheduleError = "Type your message in the box below before scheduling.";
+        return;
+      }
+      const parsedTime = localDateTimeToUtcIso(this.scheduleDateTime);
+      if (!parsedTime.ok) {
+        this.scheduleError = parsedTime.error;
+        return;
+      }
+      const normalizedTo = normalizeOutboundNumber(this.remoteNumber);
+      if (!normalizedTo) {
+        this.scheduleError = "Recipient phone number is invalid.";
+        return;
+      }
+
+      // Capture conversation identity BEFORE await so switching conversations mid-request
+      // never clears the new conversation's text/draft or pollutes its scheduled queue (#57 MF-6).
+      const targetKey = this.draftConversationKey;
+      const targetExt = this.effectiveExtensionUUID;
+      const targetSeq = this._scheduledRequestSeq;
+
+      this.scheduleSubmitting = true;
+      try {
+        const res = await createScheduledMessage({
+          extensionUUID: targetExt,
+          remoteNumber: normalizedTo,
+          message: body,
+          scheduledAtUtc: parsedTime.utcIso,
+        });
+        const sameConversation =
+          this.draftConversationKey === targetKey &&
+          this.effectiveExtensionUUID === targetExt &&
+          this._scheduledRequestSeq === targetSeq;
+
+        if (!res.ok) {
+          if (sameConversation) {
+            this.scheduleError = res.error;
+          }
+          return;
+        }
+        if (targetKey) {
+          clearDraft(targetExt, targetKey);
+        }
+        if (sameConversation) {
+          this.scheduledMessages = [...this.scheduledMessages, res.item].sort((a, b) =>
+            (a.scheduled_at || "").localeCompare(b.scheduled_at || "")
+          );
+          this.enteredText = "";
+          this.schedulePanelOpen = false;
+          this.scheduleSuccess = `Scheduled for ${this.formatScheduledTime(res.item.scheduled_at)}.`;
+          this.armScheduledDueTimer();
+        }
+      } finally {
+        this.scheduleSubmitting = false;
+      }
+    },
+    async cancelScheduledItem(item: ScheduledMessage) {
+      if (!item?.scheduled_message_uuid || !this.effectiveExtensionUUID) {
+        return;
+      }
+      this.scheduleQueueError = "";
+      const action = item.status === "failed" ? "dismiss" : "cancel";
+      const res = await cancelScheduledMessage(this.effectiveExtensionUUID, item.scheduled_message_uuid, action);
+      if (!res.ok) {
+        this.scheduleQueueError = res.error;
+        if (res.status === 409) {
+          await this.refreshScheduledMessages();
+        }
+        return;
+      }
+      this.scheduledMessages = this.scheduledMessages.filter(
+        (row) => row.scheduled_message_uuid !== item.scheduled_message_uuid
+      );
+      this.armScheduledDueTimer();
+    },
     closeVCardPanel(restoreFocus = false) {
       this.vcardPanelOpen = false;
       this.vcardError = "";
@@ -643,11 +853,18 @@ export default {
     window.addEventListener("click", this._windowClickHandler);
 
     this._windowKeydownHandler = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && this.vcardPanelOpen) {
-        this.closeVCardPanel(true);
+      if (event.key === "Escape") {
+        if (this.vcardPanelOpen) {
+          this.closeVCardPanel(true);
+        } else if (this.schedulePanelOpen) {
+          this.closeSchedulePanel(true);
+        }
       }
     };
     window.addEventListener("keydown", this._windowKeydownHandler);
+    if (this.canScheduleCurrentConversation) {
+      this.refreshScheduledMessages();
+    }
 
     const onDropup = (payload: string) => {
       const text = typeof payload === "string" ? payload : "";
@@ -684,6 +901,10 @@ export default {
         this.clearPendingAttachments();
         this.vcardPanelOpen = false;
         this.vcardError = "";
+        this.schedulePanelOpen = false;
+        this.scheduleError = "";
+        this.scheduleSuccess = "";
+        this.scheduledMessages = [];
         this._switchingConversation = true;
         this.enteredText = "";
         clearDraft(this.effectiveExtensionUUID, payload.key);
@@ -704,6 +925,8 @@ export default {
   },
   beforeUnmount() {
     this.clearPendingAttachments();
+    this.clearScheduledDueTimer();
+    this._scheduledRequestSeq++;
     if (this.draftConversationKey) {
       saveDraft(this.effectiveExtensionUUID, this.draftConversationKey, this.enteredText);
     }
@@ -762,6 +985,70 @@ export default {
           </button>
         </div>
       </form>
+    </div>
+    <div v-if="schedulePanelOpen" class="vcard-panel schedule-panel" role="region" aria-label="Schedule message">
+      <div class="vcard-panel-header">
+        <strong>Schedule Message (1-on-1 SMS, local time)</strong>
+        <button type="button" class="vcard-panel-close" aria-label="Close schedule panel" @click="closeSchedulePanel(true)">&times;</button>
+      </div>
+      <div v-if="scheduleError" class="vcard-panel-error" role="alert">{{ scheduleError }}</div>
+      <form @submit.prevent="submitScheduledMessage">
+        <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
+          <label for="schedule-datetime" class="mb-0 small fw-semibold">Send at (your local time):</label>
+          <input
+            id="schedule-datetime"
+            v-model="scheduleDateTime"
+            type="datetime-local"
+            class="form-control form-control-sm"
+            style="max-width: 220px;"
+            required
+          />
+          <button type="button" class="btn btn-sm btn-outline-secondary" @click="applySchedulePreset('oneHour')">In 1 hour</button>
+          <button type="button" class="btn btn-sm btn-outline-secondary" @click="applySchedulePreset('tomorrowMorning')">Tomorrow 9 AM</button>
+        </div>
+        <small class="text-muted d-block mb-2">Text-only 1-on-1 SMS. Type your message in the box below, then click Schedule Send.</small>
+        <div class="vcard-panel-actions">
+          <button type="button" class="btn btn-sm btn-secondary" @click="closeSchedulePanel(true)">Cancel</button>
+          <button type="submit" class="btn btn-sm btn-primary" :disabled="scheduleSubmitting">
+            {{ scheduleSubmitting ? 'Scheduling...' : 'Schedule Send' }}
+          </button>
+        </div>
+      </form>
+    </div>
+    <div v-if="scheduleSuccess" class="alert alert-success py-1 px-2 mb-1 small d-flex justify-content-between align-items-center" role="status">
+      <span>{{ scheduleSuccess }}</span>
+      <button type="button" class="btn-close btn-sm" aria-label="Dismiss notice" @click="scheduleSuccess = ''"></button>
+    </div>
+    <div v-if="scheduleQueueError" class="alert alert-danger py-1 px-2 mb-1 small d-flex justify-content-between align-items-center" role="alert">
+      <span>{{ scheduleQueueError }}</span>
+      <button type="button" class="btn-close btn-sm" aria-label="Dismiss error" @click="scheduleQueueError = ''"></button>
+    </div>
+    <div v-if="canScheduleCurrentConversation && scheduledMessages.length > 0" class="scheduled-queue-bar mb-1" role="region" aria-label="Scheduled messages">
+      <div
+        v-for="item in scheduledMessages"
+        :key="item.scheduled_message_uuid"
+        class="scheduled-queue-item d-flex align-items-center justify-content-between gap-2 px-2 py-1 mb-1 rounded"
+        :class="{ 'border-danger bg-danger-subtle text-danger-emphasis': item.status === 'failed' }"
+      >
+        <div class="text-truncate small">
+          <span
+            :class="item.status === 'failed' ? 'fas fa-exclamation-triangle fa-fw text-danger me-1' : 'fas fa-clock fa-fw text-primary me-1'"
+            aria-hidden="true"
+          ></span>
+          <strong v-if="item.status === 'failed'">Failed ({{ formatScheduledTime(item.scheduled_at) }}):</strong>
+          <strong v-else>{{ formatScheduledTime(item.scheduled_at) }}:</strong>
+          {{ item.message }}
+          <span v-if="item.status === 'failed' && item.error_message" class="ms-1">({{ item.error_message }})</span>
+        </div>
+        <button
+          type="button"
+          class="btn btn-sm btn-outline-danger py-0 px-2"
+          :aria-label="(item.status === 'failed' ? 'Dismiss failed scheduled message for ' : 'Cancel scheduled message for ') + formatScheduledTime(item.scheduled_at)"
+          @click="cancelScheduledItem(item)"
+        >
+          {{ item.status === 'failed' ? 'Dismiss' : 'Cancel' }}
+        </button>
+      </div>
     </div>
     <div class="attachment-previews">
       <div
@@ -837,6 +1124,18 @@ export default {
           v-on:change="onAttach"
           multiple
         />
+        <button
+          v-if="canScheduleCurrentConversation"
+          ref="scheduleButton"
+          type="button"
+          class="btn btn-schedule"
+          :aria-expanded="schedulePanelOpen ? 'true' : 'false'"
+          aria-label="Schedule message"
+          title="Schedule message"
+          @click="toggleSchedulePanel"
+        >
+          <span class="fas fa-clock fa-fw" aria-hidden="true"></span>
+        </button>
         <button
           class="btn btn-send"
           :disabled="(pendingAttachments.length == 0 && enteredText.trim().length == 0) || isSendingNewMessage || hasPendingRecipientInput"
@@ -1105,6 +1404,11 @@ export default {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.scheduled-queue-item {
+  background-color: #eef5fc;
+  border: 1px solid #c9d9e8;
 }
 
 @media (max-width: 480px) {

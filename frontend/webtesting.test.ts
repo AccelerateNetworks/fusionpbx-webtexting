@@ -1799,6 +1799,7 @@ describe('#56 Automated Keyword Responses (STOP/HELP/INFO/START)', () => {
             $refs: {},
             $nextTick: (cb: Function) => cb(),
             clearPendingAttachments: vi.fn(),
+            clearScheduledDueTimer: vi.fn(),
             effectiveExtensionUUID: 'ext-1',
             draftConversationKey: '',
         };
@@ -1817,6 +1818,233 @@ describe('#56 Automated Keyword Responses (STOP/HELP/INFO/START)', () => {
             } else {
                 (globalThis as any).window = prevWin;
             }
+        }
+    });
+});
+
+describe('#57 Scheduled Messages', () => {
+    test('validates local datetime inputs, converts to UTC ISO-8601, and computes presets cleanly', async () => {
+        const {
+            defaultScheduleInputValue,
+            presetInOneHour,
+            presetTomorrowMorning,
+            localDateTimeToUtcIso,
+            formatDateForLocalInput,
+        } = await import('./lib/scheduledMessages');
+
+        const base = new Date(2026, 11, 25, 14, 7, 0, 0);
+        expect(defaultScheduleInputValue(base)).toBe('2026-12-25T14:15');
+        expect(presetInOneHour(base)).toBe('2026-12-25T15:07');
+        expect(presetTomorrowMorning(base)).toBe('2026-12-26T09:00');
+
+        const ok = localDateTimeToUtcIso(formatDateForLocalInput(new Date(base.getTime() + 3600_000)), base);
+        expect(ok.ok).toBe(true);
+        if (ok.ok) {
+            expect(ok.utcIso).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+        }
+
+        // Rejects past, invalid calendar dates (Feb 30), and > 365 days out
+        expect(localDateTimeToUtcIso('2026-12-25T14:07', base).ok).toBe(false);
+        expect(localDateTimeToUtcIso('2026-02-30T10:00', base).ok).toBe(false);
+        expect(localDateTimeToUtcIso('2028-01-15T10:00', base).ok).toBe(false);
+        expect(localDateTimeToUtcIso('not-a-date', base).ok).toBe(false);
+    });
+
+    test('create/fetch/cancel scheduled messages API helpers handle success and error responses', async () => {
+        const {
+            fetchScheduledMessages,
+            createScheduledMessage,
+            cancelScheduledMessage,
+        } = await import('./lib/scheduledMessages');
+
+        const origFetch = globalThis.fetch;
+        try {
+            globalThis.fetch = vi.fn(async (url: any, init: any) => {
+                if (String(url).includes('remote_number=')) {
+                    return {
+                        ok: true,
+                        json: async () => ({
+                            ok: true,
+                            scheduled_messages: [
+                                {
+                                    scheduled_message_uuid: 's-1',
+                                    local_number: '12065550100',
+                                    remote_number: '14255550199',
+                                    message: 'Hello later',
+                                    scheduled_at: '2026-12-26T17:00:00Z',
+                                    status: 'pending',
+                                },
+                            ],
+                        }),
+                    } as any;
+                }
+                const body = JSON.parse(init.body);
+                if (body.action === 'create') {
+                    return {
+                        ok: true,
+                        json: async () => ({
+                            ok: true,
+                            scheduled_message: {
+                                scheduled_message_uuid: 's-2',
+                                local_number: '12065550100',
+                                remote_number: body.remote_number,
+                                message: body.message,
+                                scheduled_at: body.scheduled_at,
+                                status: 'pending',
+                            },
+                        }),
+                    } as any;
+                }
+                return {
+                    ok: true,
+                    json: async () => ({ ok: true, cancelled: true }),
+                } as any;
+            }) as any;
+
+            const list = await fetchScheduledMessages('ext-1', '14255550199');
+            expect(list.ok).toBe(true);
+            if (list.ok) {
+                expect(list.items).toHaveLength(1);
+                expect(list.items[0].scheduled_message_uuid).toBe('s-1');
+            }
+
+            const created = await createScheduledMessage({
+                extensionUUID: 'ext-1',
+                remoteNumber: '14255550199',
+                message: 'Follow up',
+                scheduledAtUtc: '2026-12-26T18:00:00.000Z',
+            });
+            expect(created.ok).toBe(true);
+            if (created.ok) {
+                expect(created.item.scheduled_message_uuid).toBe('s-2');
+            }
+
+            const cancelled = await cancelScheduledMessage('ext-1', 's-2');
+            expect(cancelled.ok).toBe(true);
+
+            // Error handling on HTTP 409
+            globalThis.fetch = vi.fn(async () => ({
+                ok: false,
+                status: 409,
+                json: async () => ({ error: 'Already sent' }),
+            })) as any;
+            const cancelFail = await cancelScheduledMessage('ext-1', 's-2');
+            expect(cancelFail.ok).toBe(false);
+            if (!cancelFail.ok) {
+                expect(cancelFail.status).toBe(409);
+                expect(cancelFail.error).toBe('Already sent');
+            }
+        } finally {
+            globalThis.fetch = origFetch;
+        }
+    });
+
+    test('SendBox schedule guards: blocks attachments, protects against mid-request conversation switch, and surfaces 409 cancel errors', async () => {
+        const SendBox = (await import('./components/SendBox/SendBox.vue')).default as any;
+        const { presetInOneHour } = await import('./lib/scheduledMessages');
+        const origFetch = globalThis.fetch;
+
+        const makeCtx = () => {
+            const ctx: any = {
+                ...SendBox.data.call({ $route: { params: {}, query: {} } }),
+                location: 'Conversation',
+                remoteNumber: '14255550199',
+                groupUUID: '',
+                extensionUUID: 'ext-1',
+                $route: { params: {}, query: {} },
+                $refs: {},
+                $nextTick: (cb: Function) => cb(),
+            };
+            Object.defineProperty(ctx, 'draftConversationKey', {
+                get: () => SendBox.computed.draftConversationKey.call(ctx),
+            });
+            Object.defineProperty(ctx, 'effectiveExtensionUUID', {
+                get: () => SendBox.computed.effectiveExtensionUUID.call(ctx),
+            });
+            Object.defineProperty(ctx, 'canScheduleCurrentConversation', {
+                get: () => SendBox.computed.canScheduleCurrentConversation.call(ctx),
+            });
+            for (const [k, fn] of Object.entries(SendBox.methods)) {
+                ctx[k] = (fn as Function).bind(ctx);
+            }
+            return ctx;
+        };
+
+        try {
+            // 1. Attachments block
+            const ctx1 = makeCtx();
+            ctx1.pendingAttachments = [{ file: { name: 'pic.jpg', type: 'image/jpeg' } }];
+            ctx1.enteredText = 'Hello';
+            ctx1.scheduleDateTime = presetInOneHour();
+            await ctx1.submitScheduledMessage();
+            expect(ctx1.scheduleError).toContain('text-only SMS');
+
+            // 2. Switching conversations mid-request does NOT wipe new conversation text or pollute its queue
+            let resolveCreate!: (v: any) => void;
+            globalThis.fetch = vi.fn(
+                () =>
+                    new Promise((resolve) => {
+                        resolveCreate = resolve;
+                    })
+            ) as any;
+
+            const ctx2 = makeCtx();
+            ctx2.enteredText = 'Message for Alice';
+            ctx2.scheduleDateTime = presetInOneHour();
+            const pendingSubmit = ctx2.submitScheduledMessage();
+
+            // Simulate user switching to Bob while request is still in-flight
+            ctx2.remoteNumber = '12065550188';
+            ctx2._scheduledRequestSeq++;
+            ctx2.enteredText = 'Draft for Bob';
+            ctx2.scheduledMessages = [];
+
+            resolveCreate({
+                ok: true,
+                json: async () => ({
+                    ok: true,
+                    scheduled_message: {
+                        scheduled_message_uuid: 's-alice',
+                        local_number: '12065550100',
+                        remote_number: '14255550199',
+                        message: 'Message for Alice',
+                        scheduled_at: '2026-12-26T18:00:00Z',
+                        status: 'pending',
+                    },
+                }),
+            });
+            await pendingSubmit;
+            expect(ctx2.enteredText).toBe('Draft for Bob');
+            expect(ctx2.scheduledMessages).toHaveLength(0);
+
+            // 3. Cancel 409 shows scheduleQueueError (visible outside panel) and refreshes queue
+            let calls = 0;
+            globalThis.fetch = vi.fn(async () => {
+                calls++;
+                if (calls === 1) {
+                    return { ok: false, status: 409, json: async () => ({ error: 'Already sent' }) } as any;
+                }
+                return { ok: true, json: async () => ({ ok: true, scheduled_messages: [] }) } as any;
+            }) as any;
+
+            const ctx3 = makeCtx();
+            ctx3.scheduledMessages = [
+                {
+                    scheduled_message_uuid: 's-stale',
+                    local_number: '12065550100',
+                    remote_number: '14255550199',
+                    message: 'Stale',
+                    scheduled_at: '2026-12-26T18:00:00Z',
+                    status: 'pending',
+                },
+            ];
+            await ctx3.cancelScheduledItem(ctx3.scheduledMessages[0]);
+            expect(ctx3.scheduleQueueError).toBe('Already sent');
+            expect(calls).toBe(2);
+            expect(ctx3.scheduledMessages).toHaveLength(0);
+            ctx3.clearScheduledDueTimer();
+        } finally {
+            globalThis.fetch = origFetch;
         }
     });
 });

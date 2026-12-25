@@ -101,5 +101,28 @@ if ($domains_processed == 1 && isset($database)) {
 		$database->execute("CREATE INDEX IF NOT EXISTS idx_webtexting_messages_domain_ext_stamp ON webtexting_messages (domain_uuid, extension_uuid, start_stamp DESC)");
 		$database->execute("CREATE INDEX IF NOT EXISTS idx_webtexting_last_seen_domain_ext_thread ON webtexting_threads_last_seen (domain_uuid, extension_uuid, thread_uuid)");
 
+	//webtexting_scheduled_messages — scheduled outbound SMS queue (#57). idempotent.
+		$database->execute("CREATE TABLE IF NOT EXISTS webtexting_scheduled_messages (
+			scheduled_message_uuid uuid NOT NULL DEFAULT uuid_generate_v4(),
+			domain_uuid            uuid NOT NULL,
+			extension_uuid         uuid NOT NULL,
+			local_number           text NOT NULL,
+			remote_number          text NOT NULL,
+			group_uuid             uuid,
+			message                text NOT NULL,
+			scheduled_at           timestamptz NOT NULL,
+			status                 text NOT NULL DEFAULT 'pending'
+			                       CHECK (status IN ('pending', 'processing', 'sent', 'failed', 'cancelled')),
+			error_message          text,
+			sent_message_uuid      uuid,
+			created_by             uuid,
+			created_at             timestamptz NOT NULL DEFAULT NOW(),
+			updated_at             timestamptz NOT NULL DEFAULT NOW(),
+			sent_at                timestamptz,
+			CONSTRAINT webtexting_scheduled_messages_pkey PRIMARY KEY (scheduled_message_uuid)
+		)");
+		$database->execute("CREATE INDEX IF NOT EXISTS idx_webtexting_scheduled_due ON webtexting_scheduled_messages (scheduled_at) WHERE status = 'pending'");
+		$database->execute("CREATE INDEX IF NOT EXISTS idx_webtexting_scheduled_ext_convo ON webtexting_scheduled_messages (domain_uuid, extension_uuid, remote_number, scheduled_at)");
+
 		unset($webtexting_execute, $default_applied, $unique_applied);
 }
