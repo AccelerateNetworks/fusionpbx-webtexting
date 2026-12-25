@@ -1,5 +1,6 @@
 <script lang='ts'>
 import { emitter } from '../../lib/global';
+import { isKeywordAutoResponseType } from '../../lib/keywordTemplates';
 
 export type TemplatePreviewInterface = {
     link?: string;
@@ -30,6 +31,11 @@ export default {
         description: { type: String },
         templateName: { type: String },
     },
+    computed: {
+        isAutoReply(): boolean {
+            return isKeywordAutoResponseType(this.templateType);
+        },
+    },
     methods: {
         deleteTemplateRequest() {
             const label = this.templateName || 'this template';
@@ -47,6 +53,9 @@ export default {
     <tr class="align-middle" :class="{ 'text-muted': enabled === 'false' || enabled === '0' }">
         <td class="align-middle">
             {{ templateName }}
+            <span v-if="isAutoReply" class="badge bg-info text-dark ms-1">
+                Auto-Reply{{ subject ? ': ' + subject : '' }}
+            </span>
             <span v-if="enabled === 'false' || enabled === '0'" class="badge bg-secondary ms-1">Disabled</span>
         </td>
         <td class="align-middle">{{ category }}</td>

@@ -1,5 +1,6 @@
 <?php
 require_once __DIR__ . "/vendor/autoload.php";
+require_once __DIR__ . "/src/KeywordAutoResponder.php";
 require_once "root.php";
 require_once "resources/require.php";
 require_once "resources/check_auth.php";
@@ -25,6 +26,7 @@ if (!is_array($payload)) {
 
 $extensionUUID = isset($payload['extension_uuid']) && is_string($payload['extension_uuid']) ? $payload['extension_uuid'] : '';
 $userUUID = isset($_SESSION['user_uuid']) && is_string($_SESSION['user_uuid']) ? $_SESSION['user_uuid'] : null;
+$isDomainAdmin = function_exists('if_group') && (if_group('superadmin') || if_group('admin'));
 $extension = null;
 foreach ($_SESSION['user']['extension'] ?? [] as $ext) {
     if (($ext['extension_uuid'] ?? '') === $extensionUUID) {
@@ -85,17 +87,110 @@ if (is_bool($rawEnabled)) {
 $language = $strField($payload, 'language', WEBTEXTING_TEMPLATE_MAX_META_LEN);
 $category = $strField($payload, 'category', WEBTEXTING_TEMPLATE_MAX_META_LEN);
 $subcategory = $strField($payload, 'subcategory', WEBTEXTING_TEMPLATE_MAX_META_LEN);
+$rawSubject = isset($payload['subject']) && is_string($payload['subject']) ? $payload['subject'] : '';
 $subject = $strField($payload, 'subject', WEBTEXTING_TEMPLATE_MAX_META_LEN);
-$templateType = $strField($payload, 'templateType', WEBTEXTING_TEMPLATE_MAX_META_LEN);
-if ($templateType === '') {
-    $templateType = 'Quick Response';
-}
+$templateType = KeywordAutoResponder::normalizeTemplateType($payload['templateType'] ?? '');
 $description = $strField($payload, 'description', WEBTEXTING_TEMPLATE_MAX_META_LEN);
 
 $rawUuid = isset($payload['template_uuid']) && is_string($payload['template_uuid']) ? trim($payload['template_uuid']) : '';
 $isCreate = ($rawUuid === '' || strtolower($rawUuid) === 'undefined' || strtolower($rawUuid) === 'null');
 
+if (!$isCreate && preg_match('/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/', $rawUuid) !== 1) {
+    http_response_code(400);
+    echo json_encode(["error" => "invalid template_uuid"], JSON_INVALID_UTF8_SUBSTITUTE);
+    die();
+}
+
 $database = new database;
+
+// Gate creating, editing, converting, or disabling domain-wide Keyword Auto-Response rules behind admin role (#56)
+$isKeywordRule = ($templateType === KeywordAutoResponder::TEMPLATE_TYPE_KEYWORD_AUTO_RESPONSE);
+if (!$isCreate) {
+    $existingRow = $database->select(
+        "SELECT template_type FROM webtexting_message_templates WHERE email_template_uuid = :template_uuid AND domain_uuid = :domain_uuid LIMIT 1",
+        ['template_uuid' => $rawUuid, 'domain_uuid' => $domain_uuid],
+        'row'
+    );
+    if (is_array($existingRow) && KeywordAutoResponder::isKeywordAutoResponseTemplate($existingRow)) {
+        $isKeywordRule = true;
+    }
+}
+if ($isKeywordRule && !$isDomainAdmin) {
+    http_response_code(403);
+    echo json_encode([
+        "error" => "Only domain administrators can create or modify Keyword Auto-Response rules.",
+    ], JSON_INVALID_UTF8_SUBSTITUTE);
+    die();
+}
+
+if ($templateType === KeywordAutoResponder::TEMPLATE_TYPE_KEYWORD_AUTO_RESPONSE) {
+    $parsedKw = KeywordAutoResponder::parseTriggerKeywordsStrict($rawSubject);
+    if ($parsedKw['has_control']) {
+        http_response_code(400);
+        echo json_encode(["error" => "Trigger keywords contain invalid characters."], JSON_INVALID_UTF8_SUBSTITUTE);
+        die();
+    }
+    if ($parsedKw['too_long']) {
+        http_response_code(400);
+        echo json_encode([
+            "error" => "Each trigger keyword must be " . KeywordAutoResponder::MAX_KEYWORD_LEN . " characters or fewer.",
+        ], JSON_INVALID_UTF8_SUBSTITUTE);
+        die();
+    }
+    if ($parsedKw['too_many']) {
+        http_response_code(400);
+        echo json_encode([
+            "error" => "At most " . KeywordAutoResponder::MAX_KEYWORDS_PER_RULE . " trigger keywords are allowed per rule.",
+        ], JSON_INVALID_UTF8_SUBSTITUTE);
+        die();
+    }
+    $keywords = $parsedKw['keywords'];
+    if (empty($keywords)) {
+        http_response_code(400);
+        echo json_encode([
+            "error" => "Keyword Auto-Response templates must include at least one trigger keyword (e.g. STOP, HELP, INFO).",
+        ], JSON_INVALID_UTF8_SUBSTITUTE);
+        die();
+    }
+    $subject = KeywordAutoResponder::formatTriggerKeywords($keywords);
+    $subjectLen = function_exists('mb_strlen') ? mb_strlen($subject, 'UTF-8') : strlen($subject);
+    if ($subjectLen > WEBTEXTING_TEMPLATE_MAX_META_LEN) {
+        http_response_code(400);
+        echo json_encode([
+            "error" => "Trigger keywords list must be " . WEBTEXTING_TEMPLATE_MAX_META_LEN . " characters or fewer.",
+        ], JSON_INVALID_UTF8_SUBSTITUTE);
+        die();
+    }
+
+    // Prevent self-loop / cross-rule ping-pong loops where the reply body itself is a trigger keyword
+    $allKeywords = $keywords;
+    $existingRules = $database->select(
+        "SELECT email_template_uuid, template_subject, template_body
+         FROM webtexting_message_templates
+         WHERE domain_uuid = :domain_uuid
+           AND LOWER(TRIM(COALESCE(template_type, ''))) = :template_type",
+        [
+            'domain_uuid' => $domain_uuid,
+            'template_type' => strtolower(KeywordAutoResponder::TEMPLATE_TYPE_KEYWORD_AUTO_RESPONSE),
+        ],
+        'all'
+    );
+    if (is_array($existingRules)) {
+        foreach ($existingRules as $rule) {
+            if (!$isCreate && (($rule['email_template_uuid'] ?? '') === $rawUuid)) {
+                continue;
+            }
+            $allKeywords = array_merge($allKeywords, KeywordAutoResponder::parseTriggerKeywords($rule['template_subject'] ?? ''));
+        }
+    }
+    if (KeywordAutoResponder::bodyMatchesAnyKeyword($body, $allKeywords)) {
+        http_response_code(400);
+        echo json_encode([
+            "error" => "Reply body cannot itself match a configured trigger keyword (prevents auto-reply loops).",
+        ], JSON_INVALID_UTF8_SUBSTITUTE);
+        die();
+    }
+}
 
 if ($isCreate) {
     $newUuid = uuid();

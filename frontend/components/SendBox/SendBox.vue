@@ -9,6 +9,7 @@ import {v4 as uuidv4} from 'uuid';
 import { normalizeOutboundNumber } from "../../lib/phoneSearch";
 import { saveDraft, loadDraft, clearDraft } from "../../lib/drafts";
 import { isTemplateEnabled } from "../../lib/loadTemplates";
+import { isKeywordAutoResponseType } from "../../lib/keywordTemplates";
 import {
   buildVCard30,
   ContactCardProfile,
@@ -668,7 +669,9 @@ export default {
     };
     const onTemplates = (payload: Array<any>) => {
       const list = Array.isArray(payload) ? payload : [];
-      this.templates = list.filter((tpl) => isTemplateEnabled(tpl));
+      this.templates = list.filter(
+        (tpl) => isTemplateEnabled(tpl) && !isKeywordAutoResponseType(tpl?.template_type)
+      );
       this.templatesLoading = false;
       this.templatesError = "";
     };

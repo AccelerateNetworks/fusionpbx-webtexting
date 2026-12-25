@@ -531,9 +531,233 @@ $updZero = Messages::UpdateStatus('m-missing', false, 'dom-1', $stubDbZero);
 $assertSame(520, $updZero['statusCode'], '#1 UpdateStatus zero-row returns 520');
 $assertSame(false, $updZero['updated'], '#1 UpdateStatus zero-row sets updated=false');
 
+// ---- KeywordAutoResponder (#56) ----
+require_once __DIR__ . '/../src/KeywordAutoResponder.php';
+
+$assertSame('STOP', KeywordAutoResponder::normalizeKeyword('  stop!  '), '#56 normalize trims, uppercases, strips trailing punctuation');
+$assertSame('HELP', KeywordAutoResponder::normalizeKeyword('Help??'), '#56 normalize handles multiple trailing punctuation');
+$assertSame('STORE HOURS', KeywordAutoResponder::normalizeKeyword("store   hours."), '#56 normalize collapses internal whitespace');
+$assertSame('', KeywordAutoResponder::normalizeKeyword("STOP\nplease"), '#56 normalize rejects multiline');
+$assertSame('', KeywordAutoResponder::normalizeKeyword("STOP\0"), '#56 normalize rejects trailing NUL byte before trim');
+$assertSame('', KeywordAutoResponder::normalizeKeyword("\0STOP"), '#56 normalize rejects leading NUL byte before trim');
+$assertSame(str_repeat('A', 64), KeywordAutoResponder::normalizeKeyword(str_repeat('a', 64)), '#56 normalize accepts 64-char boundary');
+$assertSame('', KeywordAutoResponder::normalizeKeyword(str_repeat('a', 65)), '#56 normalize rejects 65-char message');
+
+$strictOk = KeywordAutoResponder::parseTriggerKeywordsStrict(' stop, unsubscribe; CANCEL, stop! , ');
+$assertSame(['STOP', 'UNSUBSCRIBE', 'CANCEL'], $strictOk['keywords'], '#56 parseTriggerKeywordsStrict splits, normalizes, deduplicates');
+$assertSame(false, $strictOk['too_many'], '#56 strict too_many false within limit');
+$assertSame(false, $strictOk['too_long'], '#56 strict too_long false within limit');
+$strictTooLong = KeywordAutoResponder::parseTriggerKeywordsStrict('STOP, ' . str_repeat('X', 65));
+$assertSame(true, $strictTooLong['too_long'], '#56 strict flags keyword > 64 chars');
+$strictTooMany = KeywordAutoResponder::parseTriggerKeywordsStrict(implode(',', array_map(fn($i) => "KW$i", range(1, 22))));
+$assertSame(true, $strictTooMany['too_many'], '#56 strict flags > 20 keywords');
+$assertSame(20, count($strictTooMany['keywords']), '#56 strict caps parsed keywords at 20');
+$assertSame(true, KeywordAutoResponder::parseTriggerKeywordsStrict("STOP\0")['has_control'], '#56 strict flags NUL byte');
+
+$assertSame(
+    'STOP, HELP',
+    KeywordAutoResponder::formatTriggerKeywords(['STOP', 'HELP']),
+    '#56 formatTriggerKeywords joins canonically'
+);
+
+$assertSame(
+    KeywordAutoResponder::TEMPLATE_TYPE_KEYWORD_AUTO_RESPONSE,
+    KeywordAutoResponder::normalizeTemplateType('  keyword auto-response '),
+    '#56 normalizeTemplateType accepts Keyword Auto-Response case-insensitively'
+);
+$assertSame(
+    'Custom Type',
+    KeywordAutoResponder::normalizeTemplateType('Custom Type'),
+    '#56 normalizeTemplateType preserves unknown non-empty types on edit'
+);
+$assertSame(
+    KeywordAutoResponder::TEMPLATE_TYPE_QUICK_RESPONSE,
+    KeywordAutoResponder::normalizeTemplateType(''),
+    '#56 normalizeTemplateType defaults empty string to Quick Response'
+);
+
+$assertSame(true, KeywordAutoResponder::isEligibleInbound('12065550199', '12065550100', null, 'text/plain'), '#56 1-on-1 plain SMS eligible');
+$assertSame(false, KeywordAutoResponder::isEligibleInbound('12065550199', '12065550100', 'grp-123', 'text/plain'), '#56 group MMS never eligible');
+$assertSame(false, KeywordAutoResponder::isEligibleInbound('12065550100', '12065550100', null, 'text/plain'), '#56 self-text never eligible');
+$assertSame(false, KeywordAutoResponder::isEligibleInbound('12065550199', '12065550100', null, 'message/cpim'), '#56 non-plain contentType not eligible');
+
+$assertSame(true, KeywordAutoResponder::bodyMatchesAnyKeyword('STOP!', ['STOP', 'HELP']), '#56 bodyMatchesAnyKeyword catches self-loop body');
+$assertSame(false, KeywordAutoResponder::bodyMatchesAnyKeyword('Reply STOP to unsubscribe.', ['STOP']), '#56 bodyMatchesAnyKeyword allows normal reply text');
+
+$kwTemplates = [
+    [
+        'email_template_uuid' => 'tpl-quick',
+        'template_name' => 'Quick STOP',
+        'template_type' => 'Quick Response',
+        'template_subject' => 'STOP',
+        'template_body' => 'Should never auto-reply',
+        'template_enabled' => 'true',
+    ],
+    [
+        'email_template_uuid' => 'tpl-disabled',
+        'template_name' => 'Disabled INFO',
+        'template_type' => 'Keyword Auto-Response',
+        'template_subject' => 'INFO',
+        'template_body' => 'Disabled reply',
+        'template_enabled' => 'false',
+    ],
+    [
+        'email_template_uuid' => 'tpl-stop',
+        'template_name' => 'STOP Rule',
+        'template_type' => 'Keyword Auto-Response',
+        'template_subject' => 'STOP, UNSUBSCRIBE',
+        'template_body' => 'Your opt-out request has been received.',
+        'template_enabled' => 'true',
+    ],
+    [
+        'email_template_uuid' => 'tpl-help',
+        'template_name' => 'HELP Rule',
+        'template_type' => 'Keyword Auto-Response',
+        'template_subject' => 'HELP, INFO',
+        'template_body' => 'Call us for help.',
+        'template_enabled' => 'true',
+    ],
+];
+
+$mStop = KeywordAutoResponder::matchTemplate('  unsubscribe! ', $kwTemplates);
+$assertSame('UNSUBSCRIBE', $mStop['keyword'] ?? null, '#56 matches alias keyword case-insensitively');
+$assertSame('Your opt-out request has been received.', $mStop['reply_body'] ?? null, '#56 returns matching reply body');
+$mInfo = KeywordAutoResponder::matchTemplate('info?', $kwTemplates);
+$assertSame('tpl-help', $mInfo['template_uuid'] ?? null, '#56 skips disabled rule and matches enabled rule');
+
+// False-positive suite: ordinary customer messages must never trigger
+foreach (['Please stop by at 3pm', 'Yes', 'Stop it', 'STOP please', '"STOP"', 'S T O P', 'STOP 😀'] as $nonTrigger) {
+    $assertSame(null, KeywordAutoResponder::matchTemplate($nonTrigger, $kwTemplates), "#56 non-trigger ignored: {$nonTrigger}");
+}
+
+// Dedup SQL column names contract (must match webtexting_messages schema)
+$dedupQ = KeywordAutoResponder::buildDedupQuery('dom-1', 'ext-1', '12065550100', '12065550199', 'Call us for help.');
+$assertTrue(str_contains($dedupQ['sql'], 'from_number = :from_number'), '#56 dedup SQL uses from_number column');
+$assertTrue(str_contains($dedupQ['sql'], 'to_number = :to_number'), '#56 dedup SQL uses to_number column');
+$assertTrue(str_contains($dedupQ['sql'], 'message = :message'), '#56 dedup SQL uses message column');
+$assertTrue(str_contains($dedupQ['sql'], 'group_uuid IS NULL'), '#56 dedup SQL filters group_uuid IS NULL');
+$assertSame('12065550100', $dedupQ['params']['from_number'], '#56 dedup binds local number as from_number');
+$assertSame('12065550199', $dedupQ['params']['to_number'], '#56 dedup binds remote number as to_number');
+
+// Production path with stub DB exercising template query, dedup query, OutgoingSMS, OutboundDeliveryHelper::normalizeProviderResult, and Messages::UpdateStatus
+$fakeDest = (object)['domainUUID' => 'dom-1', 'extensionUUID' => 'ext-1', 'number' => '12065550100'];
+$makeStubDb = static function (array $rows, bool $dedupHit = false) {
+    return new class($rows, $dedupHit) {
+        public $queries = [];
+        public $message = ['code' => '200'];
+        private $rows;
+        private $dedupHit;
+        public function __construct($rows, $dedupHit) {
+            $this->rows = $rows;
+            $this->dedupHit = $dedupHit;
+        }
+        public function select($sql, $params, $type) {
+            $this->queries[] = ['sql' => $sql, 'params' => $params, 'type' => $type];
+            if ($type === 'all') {
+                return $this->rows;
+            }
+            if ($type === 'column') {
+                return $this->dedupHit ? 1 : false;
+            }
+            if ($type === 'row') {
+                return ['message_uuid' => $params['message_uuid'] ?? ''];
+            }
+            return false;
+        }
+    };
+};
+
+$sentLog = [];
+$savedLog = [];
+$stubDb = $makeStubDb($kwTemplates, false);
+$resOk = KeywordAutoResponder::handleInboundSMS(
+    $fakeDest,
+    '12065550199',
+    '12065550100',
+    'HELP!',
+    static function (string $from, string $to, string $body) use (&$sentLog): string {
+        $sentLog[] = [$from, $to, $body];
+        return json_encode(['statusCode' => 200, 'ReasonPhrase' => 'OK']);
+    },
+    $stubDb,
+    static function (string $ext, string $dom, string $from, string $to, string $body, string $uuid) use (&$savedLog): void {
+        $savedLog[] = [$ext, $dom, $from, $to, $body, $uuid];
+    }
+);
+$assertSame(true, $resOk['matched'] ?? false, '#56 handleInboundSMS matched HELP');
+$assertSame(true, $resOk['delivered'] ?? false, '#56 handleInboundSMS marked delivered via OutboundDeliveryHelper::normalizeProviderResult');
+$assertSame([['12065550100', '12065550199', 'Call us for help.']], $sentLog, '#56 handleInboundSMS sends from local to remote');
+$assertSame(1, count($savedLog), '#56 handleInboundSMS persists outgoing reply before send');
+// 3rd query on $stubDb is Messages::UpdateStatus($replyUUID, true, 'dom-1', $stubDb)
+$assertSame(3, count($stubDb->queries), '#56 handleInboundSMS ran templates SELECT, dedup SELECT, and UpdateStatus UPDATE');
+$assertSame('true', $stubDb->queries[2]['params']['delivered'] ?? null, '#56 UpdateStatus received true delivered bool');
+$assertSame('dom-1', $stubDb->queries[2]['params']['scope_uuid'] ?? null, '#56 UpdateStatus received domainUUID as scope_uuid');
+
+// Failure paths: 500, non-JSON, thrown exception all return cleanly without crashing inbound delivery
+$stubDb500 = $makeStubDb($kwTemplates, false);
+$res500 = KeywordAutoResponder::handleInboundSMS(
+    $fakeDest, '12065550199', '12065550100', 'HELP',
+    static fn() => json_encode(['statusCode' => 500, 'ReasonPhrase' => 'Internal Server Error']),
+    $stubDb500,
+    static fn() => null
+);
+$assertSame(true, $res500['matched'] ?? false, '#56 500 still reports matched');
+$assertSame(false, $res500['delivered'] ?? true, '#56 500 marks delivered=false');
+$assertSame('false', $stubDb500->queries[2]['params']['delivered'] ?? null, '#56 500 persists delivered=false via UpdateStatus');
+
+$stubDbBadJson = $makeStubDb($kwTemplates, false);
+$resBadJson = KeywordAutoResponder::handleInboundSMS(
+    $fakeDest, '12065550199', '12065550100', 'HELP',
+    static fn() => 'not-json',
+    $stubDbBadJson,
+    static fn() => null
+);
+$assertSame(false, $resBadJson['delivered'] ?? true, '#56 non-JSON marks delivered=false');
+
+$stubDbThrow = $makeStubDb($kwTemplates, false);
+$resThrow = KeywordAutoResponder::handleInboundSMS(
+    $fakeDest, '12065550199', '12065550100', 'HELP',
+    static function () { throw new \RuntimeException('gateway boom'); },
+    $stubDbThrow,
+    static fn() => null
+);
+$assertSame(false, $resThrow['matched'] ?? true, '#56 thrown sender exception caught cleanly so IncomingSMS never fails');
+
+// Dedup hit suppresses duplicate auto-reply within 5-minute cooldown
+$dedupSent = 0;
+$stubDbDedup = $makeStubDb($kwTemplates, true);
+$resDedup = KeywordAutoResponder::handleInboundSMS(
+    $fakeDest, '12065550199', '12065550100', 'HELP',
+    static function () use (&$dedupSent) { $dedupSent++; return json_encode(['statusCode' => 200]); },
+    $stubDbDedup,
+    static fn() => null
+);
+$assertSame('duplicate_within_window', $resDedup['skipped_reason'] ?? null, '#56 dedup hit skips duplicate reply');
+$assertSame(0, $dedupSent, '#56 dedup hit does not invoke sender');
+
+// Ping-pong loop suppression at runtime (PING -> PONG when PONG is also a domain keyword)
+$loopRules = [
+    ['email_template_uuid' => 'l1', 'template_name' => 'Ping', 'template_type' => 'Keyword Auto-Response', 'template_subject' => 'PING', 'template_body' => 'PONG', 'template_enabled' => 'true'],
+    ['email_template_uuid' => 'l2', 'template_name' => 'Pong', 'template_type' => 'Keyword Auto-Response', 'template_subject' => 'PONG', 'template_body' => 'PING', 'template_enabled' => 'true'],
+];
+$loopSent = 0;
+$resLoop = KeywordAutoResponder::handleInboundSMS(
+    $fakeDest, '12065550199', '12065550100', 'PING',
+    static function () use (&$loopSent) { $loopSent++; return json_encode(['statusCode' => 200]); },
+    $makeStubDb($loopRules, false),
+    static fn() => null
+);
+$assertSame('loop_body_is_keyword', $resLoop['skipped_reason'] ?? null, '#56 runtime loop guard suppresses ping-pong reply');
+$assertSame(0, $loopSent, '#56 runtime loop guard does not invoke sender');
+
+// inbound-hook.php allowlist & \z anchor check
+$inboundSrc = file_get_contents(__DIR__ . '/../inbound-hook.php');
+$assertTrue(str_contains($inboundSrc, "\$allowedProviders = ['accelerate-networks']"), '#56 inbound-hook.php enforces explicit provider allowlist');
+$assertTrue(str_contains($inboundSrc, '/\\A[A-Za-z0-9_-]+\\z/'), '#56 inbound-hook.php uses \\A..\\z anchor (no trailing newline bypass)');
+
 if ($failures > 0) {
     fwrite(STDERR, sprintf("FAILED: %d failures, %d passed\n", $failures, $passed));
     exit(1);
 }
 
-echo sprintf("OK: %d Canonical + AdminRouting + MessageSearch + ThreadLifecycle + EmailReply + UploadHelper + Dashboard + OutboundDelivery assertions passed (PHP %s)\n", $passed, PHP_VERSION);
+echo sprintf("OK: %d Canonical + AdminRouting + MessageSearch + ThreadLifecycle + EmailReply + UploadHelper + Dashboard + OutboundDelivery + KeywordAutoResponder assertions passed (PHP %s)\n", $passed, PHP_VERSION);

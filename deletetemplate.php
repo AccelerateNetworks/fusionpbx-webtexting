@@ -1,5 +1,6 @@
 <?php
 require_once __DIR__ . "/vendor/autoload.php";
+require_once __DIR__ . "/src/KeywordAutoResponder.php";
 require_once "root.php";
 require_once "resources/require.php";
 require_once "resources/check_auth.php";
@@ -20,6 +21,7 @@ if (!is_array($payload)) {
 }
 
 $extensionUUID = isset($payload['extension_uuid']) && is_string($payload['extension_uuid']) ? $payload['extension_uuid'] : '';
+$isDomainAdmin = function_exists('if_group') && (if_group('superadmin') || if_group('admin'));
 $extension = null;
 foreach ($_SESSION['user']['extension'] ?? [] as $ext) {
     if (($ext['extension_uuid'] ?? '') === $extensionUUID) {
@@ -46,6 +48,19 @@ if (preg_match('/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0
 }
 
 $database = new database;
+$existingRow = $database->select(
+    "SELECT template_type FROM webtexting_message_templates WHERE domain_uuid = :domain_uuid AND email_template_uuid = :template_uuid LIMIT 1",
+    ['domain_uuid' => $domain_uuid, 'template_uuid' => $templateUUID],
+    'row'
+);
+if (is_array($existingRow) && KeywordAutoResponder::isKeywordAutoResponseTemplate($existingRow) && !$isDomainAdmin) {
+    http_response_code(403);
+    echo json_encode([
+        "error" => "Only domain administrators can delete Keyword Auto-Response rules.",
+    ], JSON_INVALID_UTF8_SUBSTITUTE);
+    die();
+}
+
 $sql = "DELETE FROM webtexting_message_templates
         WHERE domain_uuid = :domain_uuid
           AND email_template_uuid = :template_uuid

@@ -1686,3 +1686,137 @@ describe('#1 Outbound SMS/MMS delivery & failure reporting', () => {
         expect(ctx.AlertList).toHaveLength(countBefore);
     });
 });
+
+describe('#56 Automated Keyword Responses (STOP/HELP/INFO/START)', () => {
+    test('parses, normalizes, deduplicates trigger keywords, rejects NUL/overlong, and excludes YES from START preset', async () => {
+        const {
+            TEMPLATE_TYPE_QUICK_RESPONSE,
+            TEMPLATE_TYPE_KEYWORD_AUTO_RESPONSE,
+            KEYWORD_AUTO_RESPONSE_PRESETS,
+            isKeywordAutoResponseType,
+            normalizeTriggerKeyword,
+            parseTriggerKeywords,
+            formatTriggerKeywords,
+            bodyMatchesAnyKeyword,
+        } = await import('./lib/keywordTemplates');
+
+        expect(isKeywordAutoResponseType(TEMPLATE_TYPE_KEYWORD_AUTO_RESPONSE)).toBe(true);
+        expect(isKeywordAutoResponseType('  keyword auto-response ')).toBe(true);
+        expect(isKeywordAutoResponseType(TEMPLATE_TYPE_QUICK_RESPONSE)).toBe(false);
+        expect(isKeywordAutoResponseType(null)).toBe(false);
+
+        expect(normalizeTriggerKeyword('STOP\0')).toBe('');
+        expect(normalizeTriggerKeyword('a'.repeat(64))).toBe('A'.repeat(64));
+        expect(normalizeTriggerKeyword('a'.repeat(65))).toBe('');
+        expect(parseTriggerKeywords(' stop, unsubscribe; CANCEL, stop! , ')).toEqual([
+            'STOP',
+            'UNSUBSCRIBE',
+            'CANCEL',
+        ]);
+        expect(formatTriggerKeywords('help!, info?')).toBe('HELP, INFO');
+        expect(bodyMatchesAnyKeyword('STOP!', ['STOP', 'HELP'])).toBe(true);
+        expect(bodyMatchesAnyKeyword('Your opt-out request has been received.', ['STOP'])).toBe(false);
+
+        expect(KEYWORD_AUTO_RESPONSE_PRESETS.map((p) => p.id)).toEqual(['stop', 'help', 'info', 'start']);
+        const startPreset = KEYWORD_AUTO_RESPONSE_PRESETS.find((p) => p.id === 'start')!;
+        expect(parseTriggerKeywords(startPreset.keywords)).not.toContain('YES');
+        const stopPreset = KEYWORD_AUTO_RESPONSE_PRESETS.find((p) => p.id === 'stop')!;
+        expect(stopPreset.body).not.toContain('will no longer receive');
+    });
+
+    test('TemplatesForm validates keywords/loops, hydrates existing rule from route query, TemplatePreview shows badge, and SendBox filters auto-replies at runtime', async () => {
+        const TemplatesForm = (await import('./components/TemplatesForm/TemplatesForm.vue')).default as any;
+        const TemplatePreview = (await import('./components/TemplatePreview/TemplatePreview.vue')).default as any;
+        const SendBox = (await import('./components/SendBox/SendBox.vue')).default as any;
+        const { KEYWORD_AUTO_RESPONSE_PRESETS } = await import('./lib/keywordTemplates');
+
+        const emitted: any[] = [];
+        const onEdit = (p: any) => emitted.push(p);
+        emitter.on('edit-template', onEdit);
+        try {
+            const routeQuery = {
+                email_template_uuid: 'tpl-123',
+                template_type: 'Keyword Auto-Response',
+                template_name: 'Existing HELP',
+                template_subject: 'HELP',
+                template_body: 'Call support.',
+                template_enabled: 'true',
+            };
+            const ctx: any = {
+                $route: { query: routeQuery },
+                $router: { push: vi.fn() },
+                ...TemplatesForm.data.call({ $route: { query: routeQuery } }),
+            };
+            Object.defineProperty(ctx, 'isKeywordAutoResponse', {
+                get: () => TemplatesForm.computed.isKeywordAutoResponse.call(ctx),
+            });
+            for (const [k, fn] of Object.entries(TemplatesForm.methods)) {
+                ctx[k] = (fn as Function).bind(ctx);
+            }
+
+            // Hydrates existing keyword rule cleanly from route query
+            expect(ctx.formInputs.template_uuid).toBe('tpl-123');
+            expect(ctx.isKeywordAutoResponse).toBe(true);
+            expect(ctx.formInputs.subject).toBe('HELP');
+
+            // Rejects empty trigger keywords
+            ctx.formInputs.subject = '   ';
+            ctx.requestTemplateSave({ preventDefault: vi.fn() } as any);
+            expect(ctx.formError).toContain('trigger keyword');
+            expect(emitted).toHaveLength(0);
+
+            // Rejects self-loop body matching its own keyword
+            ctx.formInputs.subject = 'PING';
+            ctx.formInputs.body = 'ping!';
+            ctx.requestTemplateSave({ preventDefault: vi.fn() } as any);
+            expect(ctx.formError).toContain('auto-reply loops');
+            expect(emitted).toHaveLength(0);
+
+            // Preset applies cleanly when fields are cleared
+            ctx.formInputs.templateName = '';
+            ctx.formInputs.subject = '';
+            ctx.formInputs.body = '';
+            ctx.applyKeywordPreset(KEYWORD_AUTO_RESPONSE_PRESETS[0]);
+            ctx.requestTemplateSave({ preventDefault: vi.fn() } as any);
+            expect(ctx.formError).toBe('');
+            expect(emitted).toHaveLength(1);
+            expect(emitted[0].templateType).toBe('Keyword Auto-Response');
+            expect(emitted[0].subject).toBe('STOP, UNSUBSCRIBE');
+        } finally {
+            emitter.off('edit-template', onEdit);
+        }
+
+        // TemplatePreview computed badge flag
+        expect(TemplatePreview.computed.isAutoReply.call({ templateType: 'Keyword Auto-Response' })).toBe(true);
+        expect(TemplatePreview.computed.isAutoReply.call({ templateType: 'Quick Response' })).toBe(false);
+
+        // SendBox runtime onTemplates filters out Keyword Auto-Response rows
+        const prevWin = (globalThis as any).window;
+        (globalThis as any).window = { addEventListener: vi.fn(), removeEventListener: vi.fn() };
+        const sbCtx: any = {
+            ...SendBox.data.call({ $route: { params: {}, query: {} } }),
+            $route: { params: {}, query: {} },
+            $refs: {},
+            $nextTick: (cb: Function) => cb(),
+            clearPendingAttachments: vi.fn(),
+            effectiveExtensionUUID: 'ext-1',
+            draftConversationKey: '',
+        };
+        SendBox.mounted.call(sbCtx);
+        try {
+            emitter.emit('backfill-template-complete', [
+                { email_template_uuid: 'q1', template_name: 'Greeting', template_type: 'Quick Response', template_enabled: 'true', template_body: 'Hi!' },
+                { email_template_uuid: 'k1', template_name: 'STOP', template_type: 'Keyword Auto-Response', template_enabled: 'true', template_body: 'Opted out.' },
+                { email_template_uuid: 'q2', template_name: 'Off', template_type: 'Quick Response', template_enabled: 'false', template_body: 'Disabled' },
+            ]);
+            expect(sbCtx.templates.map((t: any) => t.email_template_uuid)).toEqual(['q1']);
+        } finally {
+            SendBox.beforeUnmount.call(sbCtx);
+            if (prevWin === undefined) {
+                delete (globalThis as any).window;
+            } else {
+                (globalThis as any).window = prevWin;
+            }
+        }
+    });
+});

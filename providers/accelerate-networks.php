@@ -6,6 +6,7 @@ require_once __DIR__ . "/../vendor/autoload.php";
 require_once __DIR__ . '/../src/Canonical.php';
 require_once __DIR__ . '/../src/WebtextingSecrets.php';
 require_once __DIR__ . '/../src/OutboundDeliveryHelper.php';
+require_once __DIR__ . '/../src/KeywordAutoResponder.php';
 function incoming()
 {
     header("Content-Type: application/json");

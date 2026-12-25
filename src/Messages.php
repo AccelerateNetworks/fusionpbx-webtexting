@@ -1,6 +1,7 @@
 <?php
 declare(strict_types=1);
 // require_once "app/webtexting/sse.php";
+require_once __DIR__ . '/KeywordAutoResponder.php';
 use Minishlink\WebPush\WebPush;
 use Minishlink\WebPush\Subscription;
 
@@ -15,6 +16,11 @@ final class Messages
         }
 
         Messages::_incoming($destination, $from, $to, $body, "text/plain", null);
+
+        // Evaluate enabled domain Keyword Auto-Response rules (STOP/HELP/INFO/custom) on 1-on-1 inbound SMS (#56)
+        if (class_exists('KeywordAutoResponder')) {
+            KeywordAutoResponder::handleInboundSMS($destination, $from, $to, $body);
+        }
 
         return true;
     }
