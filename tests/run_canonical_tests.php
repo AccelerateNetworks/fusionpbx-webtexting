@@ -632,10 +632,10 @@ foreach (['Please stop by at 3pm', 'Yes', 'Stop it', 'STOP please', '"STOP"', 'S
 
 // Dedup SQL column names contract (must match webtexting_messages schema)
 $dedupQ = KeywordAutoResponder::buildDedupQuery('dom-1', 'ext-1', '12065550100', '12065550199', 'Call us for help.');
-$assertTrue(str_contains($dedupQ['sql'], 'from_number = :from_number'), '#56 dedup SQL uses from_number column');
-$assertTrue(str_contains($dedupQ['sql'], 'to_number = :to_number'), '#56 dedup SQL uses to_number column');
-$assertTrue(str_contains($dedupQ['sql'], 'message = :message'), '#56 dedup SQL uses message column');
-$assertTrue(str_contains($dedupQ['sql'], 'group_uuid IS NULL'), '#56 dedup SQL filters group_uuid IS NULL');
+$assertSame(true, str_contains($dedupQ['sql'], 'from_number = :from_number'), '#56 dedup SQL uses from_number column');
+$assertSame(true, str_contains($dedupQ['sql'], 'to_number = :to_number'), '#56 dedup SQL uses to_number column');
+$assertSame(true, str_contains($dedupQ['sql'], 'message = :message'), '#56 dedup SQL uses message column');
+$assertSame(true, str_contains($dedupQ['sql'], 'group_uuid IS NULL'), '#56 dedup SQL filters group_uuid IS NULL');
 $assertSame('12065550100', $dedupQ['params']['from_number'], '#56 dedup binds local number as from_number');
 $assertSame('12065550199', $dedupQ['params']['to_number'], '#56 dedup binds remote number as to_number');
 
@@ -752,8 +752,8 @@ $assertSame(0, $loopSent, '#56 runtime loop guard does not invoke sender');
 
 // inbound-hook.php allowlist & \z anchor check
 $inboundSrc = file_get_contents(__DIR__ . '/../inbound-hook.php');
-$assertTrue(str_contains($inboundSrc, "\$allowedProviders = ['accelerate-networks']"), '#56 inbound-hook.php enforces explicit provider allowlist');
-$assertTrue(str_contains($inboundSrc, '/\\A[A-Za-z0-9_-]+\\z/'), '#56 inbound-hook.php uses \\A..\\z anchor (no trailing newline bypass)');
+$assertSame(true, str_contains($inboundSrc, "\$allowedProviders = ['accelerate-networks']"), '#56 inbound-hook.php enforces explicit provider allowlist');
+$assertSame(true, str_contains($inboundSrc, '/\\A[A-Za-z0-9_-]+\\z/'), '#56 inbound-hook.php uses \\A..\\z anchor (no trailing newline bypass)');
 
 if ($failures > 0) {
     fwrite(STDERR, sprintf("FAILED: %d failures, %d passed\n", $failures, $passed));
