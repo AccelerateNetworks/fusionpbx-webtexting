@@ -34,6 +34,19 @@ final class ScheduledMessageHelper
     }
 
     /**
+     * Exact media-type check for `application/json` (strips `; charset=...` parameters before
+     * comparing, preventing CSRF bypasses like `text/plain; a=application/json`).
+     */
+    public static function isJsonContentType($contentTypeHeader): bool
+    {
+        if (!is_string($contentTypeHeader) || trim($contentTypeHeader) === '') {
+            return false;
+        }
+        $mediaType = strtolower(trim(explode(';', $contentTypeHeader, 2)[0]));
+        return $mediaType === 'application/json';
+    }
+
+    /**
      * Validate a canonicalized destination phone number:
      * accepts 11-digit NANP (`1NXXNXXXXXX`), 5-6 digit short codes, or 7-15 digit E.164 numbers.
      * Rejects non-numeric junk like "abc" that Canonical::wire() passes through unchanged.

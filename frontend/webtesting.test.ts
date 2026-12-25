@@ -2048,3 +2048,207 @@ describe('#57 Scheduled Messages', () => {
         }
     });
 });
+
+describe('#35 Automatic Missed Call Text Response', () => {
+    test('fetchMissedCallAutoResponse and saveMissedCallAutoResponse handle success and failure cleanly', async () => {
+        const {
+            fetchMissedCallAutoResponse,
+            saveMissedCallAutoResponse,
+            MISSED_CALL_COOLDOWN_OPTIONS,
+        } = await import('./lib/missedCallAutoResponse');
+
+        expect(MISSED_CALL_COOLDOWN_OPTIONS.map((o) => o.value)).toEqual([15, 30, 60, 240, 1440]);
+        const origFetch = globalThis.fetch;
+        try {
+            globalThis.fetch = vi.fn(async (_url: any, init: any) => {
+                if (init?.method === 'GET') {
+                    return {
+                        ok: true,
+                        json: async () => ({
+                            ok: true,
+                            local_number: '12065550100',
+                            rule: {
+                                auto_response_uuid: 'ar-1',
+                                local_number: '12065550100',
+                                template_uuid: 'tpl-1',
+                                custom_message: 'Sorry we missed you!',
+                                enabled: true,
+                                cooldown_minutes: 60,
+                            },
+                        }),
+                    } as any;
+                }
+                const body = JSON.parse(init.body);
+                return {
+                    ok: true,
+                    json: async () => ({
+                        ok: true,
+                        rule: {
+                            auto_response_uuid: 'ar-1',
+                            local_number: '12065550100',
+                            template_uuid: body.template_uuid || null,
+                            custom_message: body.custom_message,
+                            enabled: body.enabled,
+                            cooldown_minutes: body.cooldown_minutes,
+                        },
+                    }),
+                } as any;
+            }) as any;
+
+            const fetched = await fetchMissedCallAutoResponse('ext-1');
+            expect(fetched.ok).toBe(true);
+            if (fetched.ok) {
+                expect(fetched.localNumber).toBe('12065550100');
+                expect(fetched.rule?.enabled).toBe(true);
+            }
+
+            const saved = await saveMissedCallAutoResponse({
+                extensionUUID: 'ext-1',
+                enabled: true,
+                templateUuid: 'tpl-1',
+                customMessage: 'Fallback text',
+                cooldownMinutes: 30,
+            });
+            expect(saved.ok).toBe(true);
+            if (saved.ok) {
+                expect(saved.rule.cooldown_minutes).toBe(30);
+            }
+
+            globalThis.fetch = vi.fn(async () => ({
+                ok: false,
+                status: 400,
+                json: async () => ({ error: 'Invalid cooldown' }),
+            })) as any;
+            const err = await saveMissedCallAutoResponse({
+                extensionUUID: 'ext-1',
+                enabled: true,
+                templateUuid: null,
+                customMessage: '',
+                cooldownMinutes: 1,
+            });
+            expect(err.ok).toBe(false);
+            if (!err.ok) {
+                expect(err.error).toBe('Invalid cooldown');
+            }
+        } finally {
+            globalThis.fetch = origFetch;
+        }
+    });
+
+    test('formatMissedCallNumber, snapCooldownOption, and TemplatesMenu UI guards (no-number, blank fallback, extension switch, missing template)', async () => {
+        const { formatMissedCallNumber, snapCooldownOption } = await import('./lib/missedCallAutoResponse');
+        const TemplatesMenu = (await import('./components/TemplatesMenu/TemplatesMenu.vue')).default as any;
+
+        expect(formatMissedCallNumber('12065550100')).toBe('(206) 555-0100');
+        expect(formatMissedCallNumber('2065550100')).toBe('(206) 555-0100');
+        expect(snapCooldownOption(45)).toBe(30);
+        expect(snapCooldownOption(90)).toBe(60);
+        expect(snapCooldownOption(1000)).toBe(1440);
+
+        const origFetch = globalThis.fetch;
+        try {
+            // 1. No texting number assigned -> loads cleanly with empty localNumber
+            globalThis.fetch = vi.fn(async () => ({
+                ok: true,
+                json: async () => ({
+                    ok: true,
+                    local_number: '',
+                    local_numbers: [],
+                    rule: null,
+                    template_missing: false,
+                    last_activity: null,
+                }),
+            })) as any;
+
+            const ctx: any = {
+                ...TemplatesMenu.data(),
+                extensionUUID: 'ext-no-num',
+                extension_uuid: '',
+                $route: { query: {} },
+                effectiveExtensionUUID: 'ext-no-num',
+                ...TemplatesMenu.methods,
+            };
+            await ctx.loadMissedCallSettings();
+            expect(ctx.missedCallLoaded).toBe(true);
+            expect(ctx.missedCallLocalNumber).toBe('');
+            expect(ctx.missedCallError).toBe('');
+
+            // 2. Enabling with blank message is blocked client-side before fetch
+            const fetchSpy = vi.fn();
+            globalThis.fetch = fetchSpy as any;
+            ctx.missedCallLocalNumber = '12065550100';
+            ctx.missedCallEnabled = true;
+            ctx.missedCallTemplateUuid = 'tpl-1';
+            ctx.missedCallCustomMessage = '   ';
+            await ctx.submitMissedCallSettings();
+            expect(ctx.missedCallError).toContain('fallback message');
+            expect(fetchSpy).not.toHaveBeenCalled();
+
+            // 3. Stale response from old extension is ignored after switching extension
+            let resolveOld!: (v: any) => void;
+            const oldPromise = new Promise((r) => { resolveOld = r; });
+            let callNum = 0;
+            globalThis.fetch = vi.fn(async () => {
+                callNum++;
+                if (callNum === 1) {
+                    return oldPromise;
+                }
+                return {
+                    ok: true,
+                    json: async () => ({
+                        ok: true,
+                        local_number: '14255550199',
+                        local_numbers: ['14255550199'],
+                        rule: {
+                            local_number: '14255550199',
+                            template_uuid: 'tpl-deleted',
+                            template_name: 'Old Template',
+                            custom_message: 'Fallback reply',
+                            enabled: true,
+                            cooldown_minutes: 90,
+                            template_missing: true,
+                        },
+                        template_missing: true,
+                        last_activity: {
+                            status: 'sent',
+                            caller_number: '12065550123',
+                            error_message: null,
+                            created_at: '2026-12-25T20:00:00Z',
+                        },
+                    }),
+                };
+            }) as any;
+
+            ctx.effectiveExtensionUUID = 'ext-old';
+            const firstLoad = ctx.loadMissedCallSettings();
+            ctx.effectiveExtensionUUID = 'ext-new';
+            ctx.resetMissedCallForm();
+            const secondLoad = ctx.loadMissedCallSettings();
+            await secondLoad;
+            resolveOld({
+                ok: true,
+                json: async () => ({
+                    ok: true,
+                    local_number: '12065550100',
+                    local_numbers: ['12065550100'],
+                    rule: { local_number: '12065550100', custom_message: 'STALE', enabled: false, cooldown_minutes: 15 },
+                }),
+            });
+            await firstLoad;
+            expect(ctx.missedCallLocalNumber).toBe('14255550199');
+            expect(ctx.missedCallCustomMessage).toBe('Fallback reply');
+            expect(ctx.missedCallCooldown).toBe(60);
+            expect(ctx.missedCallTemplateMissing).toBe(true);
+            expect(TemplatesMenu.computed.hasUnavailableSelectedTemplate.call(ctx)).toBe(true);
+            expect(TemplatesMenu.computed.lastActivitySummary.call(ctx)).toContain('Last activity: sent for (206) 555-0123');
+
+            // 4. Deleting linked template clears template UUID and missing flag
+            ctx.templatePreviews = [{ template_uuid: 'tpl-deleted', templateName: 'Old Template' }];
+            ctx.removeTemplate('tpl-deleted');
+            expect(ctx.missedCallTemplateUuid).toBe('');
+            expect(ctx.missedCallTemplateMissing).toBe(false);
+        } finally {
+            globalThis.fetch = origFetch;
+        }
+    });
+});

@@ -392,6 +392,7 @@ The blank space should notify the user that they can select a thread to display 
 
             <suspense>
                 <RouterView name="rightSide" :extension_uuid="$route.query.extension_uuid"
+                    :extensionUUID="extensionUUID"
                     :remoteNumber="$route.query.number" :groupUUID="$route.query.group"
                     :ownNumber="ownNumber" :displayName="title"
                     :selectedConvo="conversationSelected" :contactEditLink="contactEditLink"

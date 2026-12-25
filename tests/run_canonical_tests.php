@@ -893,12 +893,285 @@ $assertSame(true, str_contains($workerSrc, 'dirname(__DIR__, 3)'), '#57 worker r
 $assertSame(true, str_contains($workerSrc, "AND status = 'processing'"), '#57 worker guards final status UPDATE with AND status = processing');
 
 $endpointSrc = file_get_contents(__DIR__ . '/../scheduled-messages.php');
-$assertSame(true, str_contains($endpointSrc, "stripos(\$contentType, 'application/json')"), '#57 endpoint enforces application/json Content-Type on POST');
+$assertSame(true, str_contains($endpointSrc, 'ScheduledMessageHelper::isJsonContentType'), '#57 endpoint enforces exact application/json media type on POST');
 $assertSame(true, str_contains($endpointSrc, 'utcIsoColumnExpr'), '#57 endpoint emits UTC ISO-8601 scheduled_at from SQL');
+$assertSame(true, ScheduledMessageHelper::isJsonContentType('application/json; charset=utf-8'), '#57 isJsonContentType accepts application/json with charset');
+$assertSame(false, ScheduledMessageHelper::isJsonContentType('text/plain; a=application/json'), '#57 isJsonContentType rejects text/plain CSRF bypass');
+
+// ---- MissedCallResponderHelper (#35) ----
+require_once __DIR__ . '/../src/MissedCallResponderHelper.php';
+
+$assertSame(true, MissedCallResponderHelper::isJsonContentType('application/json'), '#35 isJsonContentType accepts application/json');
+$assertSame(true, MissedCallResponderHelper::isJsonContentType('APPLICATION/JSON; charset=utf-8'), '#35 isJsonContentType accepts uppercase with charset');
+$assertSame(false, MissedCallResponderHelper::isJsonContentType('text/plain; a=application/json'), '#35 isJsonContentType rejects text/plain CSRF bypass');
+$assertSame(false, MissedCallResponderHelper::isJsonContentType(''), '#35 isJsonContentType rejects empty header');
+
+$mcOk = MissedCallResponderHelper::validateCallerForSms('(425) 555-0199', '12065550100');
+$assertSame(true, $mcOk['ok'], '#35 accepts external 10/11-digit NANP caller');
+$assertSame('14255550199', $mcOk['canonical'], '#35 canonicalizes caller to 1NXXNXXXXXX');
+$assertSame(false, MissedCallResponderHelper::validateCallerForSms('anonymous', '12065550100')['ok'], '#35 rejects anonymous caller');
+$assertSame(false, MissedCallResponderHelper::validateCallerForSms('Restricted', '12065550100')['ok'], '#35 rejects restricted caller');
+$assertSame(false, MissedCallResponderHelper::validateCallerForSms('101', '12065550100')['ok'], '#35 rejects 3-digit internal extension');
+$assertSame(false, MissedCallResponderHelper::validateCallerForSms('12065550100', '12065550100')['ok'], '#35 rejects self-call');
+$assertSame(false, MissedCallResponderHelper::validateCallerForSms('442071234567', '12065550100')['ok'], '#35 rejects non-NANP international caller');
+$assertSame(false, MissedCallResponderHelper::validateCallerForSms('1234567890', '12065550100')['ok'], '#35 rejects invalid NANP 10-digit caller');
+$assertSame(false, MissedCallResponderHelper::validateCallerForSms('18005551212', '12065550100')['ok'], '#35 rejects 800 toll-free caller');
+$assertSame(false, MissedCallResponderHelper::validateCallerForSms('888-555-1212', '12065550100')['ok'], '#35 rejects 888 toll-free caller');
+$assertSame(false, MissedCallResponderHelper::validateCallerForSms('19005551212', '12065550100')['ok'], '#35 rejects 900 premium caller');
+
+$ruleBad = MissedCallResponderHelper::validateRulePayload(['enabled' => true, 'cooldown_minutes' => 60, 'template_uuid' => '', 'custom_message' => '   '], '12065550100');
+$assertSame(false, $ruleBad['ok'], '#35 rejects enabling without custom message');
+$ruleNoFallback = MissedCallResponderHelper::validateRulePayload(['enabled' => true, 'cooldown_minutes' => 60, 'template_uuid' => '550e8400-e29b-41d4-a716-446655440000', 'custom_message' => ''], '12065550100');
+$assertSame(false, $ruleNoFallback['ok'], '#35 requires non-empty fallback when template linked and enabled');
+$ruleCoolBad = MissedCallResponderHelper::validateRulePayload(['enabled' => true, 'cooldown_minutes' => 2, 'custom_message' => 'Hi'], '12065550100');
+$assertSame(false, $ruleCoolBad['ok'], '#35 rejects cooldown < 5 minutes');
+$ruleOk = MissedCallResponderHelper::validateRulePayload(['enabled' => true, 'cooldown_minutes' => 60, 'template_uuid' => '550e8400-e29b-41d4-a716-446655440000', 'custom_message' => 'Fallback'], '(206) 555-0100');
+$assertSame(true, $ruleOk['ok'], '#35 accepts valid rule payload');
+$assertSame('12065550100', $ruleOk['local_number'] ?? null, '#35 canonicalizes rule local_number');
+
+$assertSame('Live Template Body', MissedCallResponderHelper::resolveReplyBody([
+    'template_uuid' => '550e8400-e29b-41d4-a716-446655440000',
+    'template_enabled' => 'true',
+    'template_type' => 'Quick Response',
+    'template_body' => 'Live Template Body',
+    'custom_message' => 'Fallback',
+]), '#35 prefers live enabled template body');
+$assertSame('Fallback', MissedCallResponderHelper::resolveReplyBody([
+    'template_uuid' => '550e8400-e29b-41d4-a716-446655440000',
+    'template_enabled' => 'false',
+    'template_body' => 'Disabled Body',
+    'custom_message' => 'Fallback',
+]), '#35 falls back to custom_message if linked template disabled');
+$assertSame('Fallback', MissedCallResponderHelper::resolveReplyBody([
+    'template_uuid' => '550e8400-e29b-41d4-a716-446655440000',
+    'template_enabled' => null,
+    'template_body' => null,
+    'custom_message' => 'Fallback',
+]), '#35 falls back to custom_message when linked template was deleted');
+$assertSame('Fallback', MissedCallResponderHelper::resolveReplyBody([
+    'template_uuid' => '550e8400-e29b-41d4-a716-446655440000',
+    'template_enabled' => 'true',
+    'template_type' => 'Keyword Auto-Response',
+    'template_body' => 'STOP reply',
+    'custom_message' => 'Fallback',
+]), '#35 ignores Keyword Auto-Response template and falls back');
+
+$cdrSql = MissedCallResponderHelper::findUnprocessedMissedCdrsSql(10, 50);
+$assertSame(true, str_contains($cdrSql, 'FROM v_xml_cdr c'), '#35 CDR query reads v_xml_cdr');
+$assertSame(true, str_contains($cdrSql, "COALESCE(NULLIF(c.caller_destination, ''), c.destination_number, '')"), '#35 CDR query matches caller_destination first with destination_number fallback');
+$assertSame(true, str_contains($cdrSql, 'substr(r.local_number, 2)'), '#35 CDR query matches both 11-digit and 10-digit DIDs');
+$assertSame(true, str_contains($cdrSql, 'c.originating_leg_uuid IS NULL'), '#35 CDR query restricts to A-leg rows');
+$assertSame(true, str_contains($cdrSql, 'c.missed_call = true'), '#35 CDR query filters missed_call = true');
+$assertSame(true, str_contains($cdrSql, "c.direction = 'inbound'"), '#35 CDR query filters inbound direction');
+$assertSame(true, str_contains($cdrSql, 'c.start_stamp >= (NOW() - INTERVAL'), '#35 CDR query bounds indexed start_stamp');
+$assertSame(true, str_contains($cdrSql, 'c.end_stamp >= r.updated_at'), '#35 CDR query never texts callers from before rule enabled');
+$assertSame(true, str_contains($cdrSql, 'INNER JOIN webtexting_destinations d'), '#35 CDR query joins active webtexting_destinations');
+$assertSame(true, str_contains($cdrSql, 'DISTINCT ON (c.xml_cdr_uuid)'), '#35 CDR query deterministically deduplicates shared-number rules');
+$assertSame(true, str_contains($cdrSql, "COALESCE(c.hangup_cause, '') <> 'CALL_REJECTED'"), '#35 CDR query excludes CALL_REJECTED');
+$assertSame(true, str_contains(MissedCallResponderHelper::claimCdrLogSql(), 'ON CONFLICT (xml_cdr_uuid) DO NOTHING'), '#35 claim SQL deduplicates on xml_cdr_uuid');
+$cdSql = MissedCallResponderHelper::cooldownCheckSql(60);
+$assertSame(true, str_contains($cdSql, "status IN ('sent', 'processing')"), '#35 cooldown SQL counts both sent and processing rows');
+$assertSame(true, str_contains($cdSql, "status = 'failed' AND sent_message_uuid IS NOT NULL"), '#35 cooldown SQL counts failed rows that already created a message');
+$assertSame(true, str_contains($cdSql, 'xml_cdr_uuid <> :xml_cdr_uuid'), '#35 cooldown SQL excludes self claim row');
+$rateSql = MissedCallResponderHelper::numberRateLimitCheckSql(20, 100);
+$assertSame(true, str_contains($rateSql, 'hour_count >= 20 OR counts.day_count >= 100'), '#35 per-number rate limit SQL enforces hourly and daily caps');
+$assertSame(true, str_contains(MissedCallResponderHelper::markStuckProcessingFailedSql(15), "SET status = 'failed'"), '#35 stuck processing sweep marks failed without re-queueing');
+$assertSame(true, str_contains(MissedCallResponderHelper::pruneOldLogRowsSql(90), 'DELETE FROM webtexting_missed_call_log'), '#35 log retention SQL prunes old rows');
+
+$cdrRow = [
+    'xml_cdr_uuid' => '550e8400-e29b-41d4-a716-446655440099',
+    'domain_uuid' => 'dom-1',
+    'extension_uuid' => 'ext-1',
+    'local_number' => '12065550100',
+    'caller_id_number' => '(425) 555-0199',
+    'cooldown_minutes' => 60,
+    'template_uuid' => null,
+    'custom_message' => 'Sorry we missed your call!',
+];
+$mcSent = [];
+$mcStatuses = [];
+$mcRes = MissedCallResponderHelper::processCandidateCdr(
+    $cdrRow,
+    static function (string $from, string $to, string $body) use (&$mcSent): string {
+        $mcSent[] = [$from, $to, $body];
+        return json_encode(['statusCode' => 200, 'ReasonPhrase' => 'OK']);
+    },
+    static fn(): bool => true,
+    static fn(): bool => false,
+    static fn(): bool => true,
+    static fn() => 'saved-ok',
+    static function (string $uuid, bool $ok, string $dom) use (&$mcStatuses): void {
+        $mcStatuses[] = [$ok, $dom];
+    }
+);
+$assertSame('sent', $mcRes['status'], '#35 processCandidateCdr sends SMS on eligible missed call');
+$assertSame([['12065550100', '14255550199', 'Sorry we missed your call!']], $mcSent, '#35 sends from local_number to canonical caller');
+$assertSame([[true, 'dom-1']], $mcStatuses, '#35 updates delivery status with (uuid, true, domainUUID)');
+
+// Cooldown hit skips without sending
+$cdSent = 0;
+$mcCooldown = MissedCallResponderHelper::processCandidateCdr(
+    $cdrRow,
+    static function () use (&$cdSent): string { $cdSent++; return json_encode(['statusCode' => 200]); },
+    static fn(): bool => true,
+    static fn(): bool => true,
+    static fn(): bool => true,
+    static fn() => 'saved-ok',
+    static fn() => null
+);
+$assertSame('skipped', $mcCooldown['status'], '#35 cooldown active skips sending');
+$assertSame('cooldown_active', $mcCooldown['error_message'], '#35 records cooldown_active reason');
+$assertSame(0, $cdSent, '#35 cooldown does not invoke sender');
+
+// Per-number hourly/daily rate cap skips without sending
+$capSent = 0;
+$mcCap = MissedCallResponderHelper::processCandidateCdr(
+    $cdrRow,
+    static function () use (&$capSent): string { $capSent++; return json_encode(['statusCode' => 200]); },
+    static fn(): bool => true,
+    static fn(): bool => false,
+    static fn(): bool => true,
+    static fn() => 'saved-ok',
+    static fn() => null,
+    null,
+    static fn(): bool => true
+);
+$assertSame('skipped', $mcCap['status'], '#35 rate cap skips sending');
+$assertSame('rate_capped', $mcCap['error_message'], '#35 records rate_capped reason');
+$assertSame(0, $capSent, '#35 rate cap does not invoke sender');
+
+// Already claimed CDR does not send
+$dupSent = 0;
+$mcDup = MissedCallResponderHelper::processCandidateCdr(
+    $cdrRow,
+    static function () use (&$dupSent): string { $dupSent++; return json_encode(['statusCode' => 200]); },
+    static fn(): bool => false,
+    static fn(): bool => false,
+    static fn(): bool => true,
+    static fn() => 'saved-ok',
+    static fn() => null
+);
+$assertSame(false, $mcDup['claimed'], '#35 duplicate claim returns claimed=false');
+$assertSame(0, $dupSent, '#35 duplicate claim never invokes sender');
+
+// Ownership revoked fails without sending
+$ownSent = 0;
+$mcOwn = MissedCallResponderHelper::processCandidateCdr(
+    $cdrRow,
+    static function () use (&$ownSent): string { $ownSent++; return json_encode(['statusCode' => 200]); },
+    static fn(): bool => true,
+    static fn(): bool => false,
+    static fn(): bool => false,
+    static fn() => 'saved-ok',
+    static fn() => null
+);
+$assertSame('failed', $mcOwn['status'], '#35 revoked ownership fails cleanly');
+$assertSame(0, $ownSent, '#35 revoked ownership never invokes sender');
+
+// Anonymous caller is claimed & logged as skipped (never re-scanned every minute)
+$anonClaimed = 0;
+$mcAnon = MissedCallResponderHelper::processCandidateCdr(
+    array_merge($cdrRow, ['caller_id_number' => 'anonymous']),
+    static fn(): string => json_encode(['statusCode' => 200]),
+    static function () use (&$anonClaimed): bool { $anonClaimed++; return true; },
+    static fn(): bool => false,
+    static fn(): bool => true,
+    static fn() => 'saved-ok',
+    static fn() => null
+);
+$assertSame(1, $anonClaimed, '#35 anonymous caller still claims log row so it is not re-scanned');
+$assertSame('skipped', $mcAnon['status'], '#35 anonymous caller returns skipped');
+$assertSame('anonymous_caller', $mcAnon['error_message'], '#35 anonymous caller logs anonymous_caller');
+
+// Empty reply body skips cleanly without invoking sender
+$emptySent = 0;
+$mcEmpty = MissedCallResponderHelper::processCandidateCdr(
+    array_merge($cdrRow, ['custom_message' => '   ']),
+    static function () use (&$emptySent): string { $emptySent++; return json_encode(['statusCode' => 200]); },
+    static fn(): bool => true,
+    static fn(): bool => false,
+    static fn(): bool => true,
+    static fn() => 'saved-ok',
+    static fn() => null
+);
+$assertSame('skipped', $mcEmpty['status'], '#35 empty reply body returns skipped');
+$assertSame('empty_reply_body', $mcEmpty['error_message'], '#35 empty reply body logs empty_reply_body');
+$assertSame(0, $emptySent, '#35 empty reply body never invokes sender');
+
+// Non-2xx send returns failed & updates status to false
+$failStatuses = [];
+$mc502 = MissedCallResponderHelper::processCandidateCdr(
+    $cdrRow,
+    static fn(): string => json_encode(['statusCode' => 502, 'ReasonPhrase' => 'Bad Gateway']),
+    static fn(): bool => true,
+    static fn(): bool => false,
+    static fn(): bool => true,
+    static fn() => 'saved-ok',
+    static function (string $uuid, bool $ok, string $dom) use (&$failStatuses): void {
+        $failStatuses[] = [$ok, $dom];
+    }
+);
+$assertSame('failed', $mc502['status'], '#35 non-2xx send marks failed');
+$assertSame([[false, 'dom-1']], $failStatuses, '#35 non-2xx send persists delivered=false');
+
+// OutgoingSMS returning false fails cleanly without invoking sender
+$saveFalseSent = 0;
+$mcSaveFalse = MissedCallResponderHelper::processCandidateCdr(
+    $cdrRow,
+    static function () use (&$saveFalseSent): string { $saveFalseSent++; return json_encode(['statusCode' => 200]); },
+    static fn(): bool => true,
+    static fn(): bool => false,
+    static fn(): bool => true,
+    static fn() => false,
+    static fn() => null
+);
+$assertSame('failed', $mcSaveFalse['status'], '#35 OutgoingSMS=false fails cleanly');
+$assertSame(0, $saveFalseSent, '#35 OutgoingSMS=false never invokes sender');
+
+// Thrown sender exception is caught cleanly & updates status to false
+$excStatuses = [];
+$mcExc = MissedCallResponderHelper::processCandidateCdr(
+    $cdrRow,
+    static function (): string { throw new \RuntimeException('gateway boom'); },
+    static fn(): bool => true,
+    static fn(): bool => false,
+    static fn(): bool => true,
+    static fn() => 'saved-ok',
+    static function (string $uuid, bool $ok, string $dom) use (&$excStatuses): void {
+        $excStatuses[] = [$ok, $dom];
+    }
+);
+$assertSame('failed', $mcExc['status'], '#35 thrown sender exception caught cleanly');
+$assertSame([[false, 'dom-1']], $excStatuses, '#35 thrown sender exception persists delivered=false');
+
+// Non-string local_number never throws TypeError
+$mcNonStr = MissedCallResponderHelper::processCandidateCdr(
+    array_merge($cdrRow, ['local_number' => 12345]),
+    static fn(): string => json_encode(['statusCode' => 200]),
+    static fn(): bool => true,
+    static fn(): bool => false,
+    static fn(): bool => true,
+    static fn() => 'saved-ok',
+    static fn() => null
+);
+$assertSame(false, $mcNonStr['claimed'], '#35 non-string local_number returns cleanly without TypeError');
+
+$mcWorkerSrc = file_get_contents(__DIR__ . '/../scripts/process-missed-call-responses.php');
+$assertSame(true, str_contains($mcWorkerSrc, "PHP_SAPI !== 'cli'"), '#35 worker enforces CLI-only execution');
+$assertSame(true, str_contains($mcWorkerSrc, 'dirname(__DIR__, 3)'), '#35 worker resolves FusionPBX root explicitly for CLI');
+$assertSame(true, str_contains($mcWorkerSrc, 'pg_try_advisory_lock'), '#35 worker takes PostgreSQL advisory lock');
+$assertSame(true, str_contains($mcWorkerSrc, 'markStuckProcessingFailedSql'), '#35 worker sweeps stuck processing rows');
+$assertSame(true, str_contains($mcWorkerSrc, 'pruneOldLogRowsSql'), '#35 worker prunes old log rows');
+$assertSame(true, str_contains($mcWorkerSrc, 'exit(1)'), '#35 worker exits non-zero on query errors');
+
+$mcEndpointSrc = file_get_contents(__DIR__ . '/../missed-call-auto-response.php');
+$assertSame(true, str_contains($mcEndpointSrc, 'MissedCallResponderHelper::isJsonContentType'), '#35 endpoint uses exact JSON media-type check');
+$assertSame(true, str_contains($mcEndpointSrc, 'isKeywordAutoResponseTemplate'), '#35 endpoint rejects keyword templates');
+$assertSame(true, str_contains($mcEndpointSrc, 'template_missing'), '#35 endpoint returns template_missing flag');
 
 if ($failures > 0) {
     fwrite(STDERR, sprintf("FAILED: %d failures, %d passed\n", $failures, $passed));
     exit(1);
 }
 
-echo sprintf("OK: %d Canonical + AdminRouting + MessageSearch + ThreadLifecycle + EmailReply + UploadHelper + Dashboard + OutboundDelivery + KeywordAutoResponder + ScheduledMessages assertions passed (PHP %s)\n", $passed, PHP_VERSION);
+echo sprintf("OK: %d Canonical + AdminRouting + MessageSearch + ThreadLifecycle + EmailReply + UploadHelper + Dashboard + OutboundDelivery + KeywordAutoResponder + ScheduledMessages + MissedCallResponder assertions passed (PHP %s)\n", $passed, PHP_VERSION);

@@ -124,5 +124,42 @@ if ($domains_processed == 1 && isset($database)) {
 		$database->execute("CREATE INDEX IF NOT EXISTS idx_webtexting_scheduled_due ON webtexting_scheduled_messages (scheduled_at) WHERE status = 'pending'");
 		$database->execute("CREATE INDEX IF NOT EXISTS idx_webtexting_scheduled_ext_convo ON webtexting_scheduled_messages (domain_uuid, extension_uuid, remote_number, scheduled_at)");
 
+	//webtexting_auto_responses + webtexting_missed_call_log — missed-call SMS auto-responder (#35). idempotent.
+		$database->execute("CREATE TABLE IF NOT EXISTS webtexting_auto_responses (
+			auto_response_uuid uuid NOT NULL DEFAULT uuid_generate_v4(),
+			domain_uuid        uuid NOT NULL,
+			extension_uuid     uuid NOT NULL,
+			local_number       text NOT NULL,
+			destination_uuid   uuid,
+			template_uuid      uuid,
+			template_name      text,
+			custom_message     text,
+			enabled            boolean NOT NULL DEFAULT true,
+			cooldown_minutes   integer NOT NULL DEFAULT 60
+			                   CHECK (cooldown_minutes BETWEEN 5 AND 1440),
+			updated_by         uuid,
+			created_at         timestamptz NOT NULL DEFAULT NOW(),
+			updated_at         timestamptz NOT NULL DEFAULT NOW(),
+			CONSTRAINT webtexting_auto_responses_pkey PRIMARY KEY (auto_response_uuid),
+			CONSTRAINT webtexting_auto_responses_domain_ext_num_key UNIQUE (domain_uuid, extension_uuid, local_number)
+		)");
+		$database->execute("CREATE TABLE IF NOT EXISTS webtexting_missed_call_log (
+			xml_cdr_uuid       uuid NOT NULL,
+			domain_uuid        uuid NOT NULL,
+			extension_uuid     uuid NOT NULL,
+			local_number       text NOT NULL,
+			caller_number      text NOT NULL,
+			sent_message_uuid  uuid,
+			status             text NOT NULL
+			                   CHECK (status IN ('processing', 'sent', 'failed', 'skipped')),
+			error_message      text,
+			created_at         timestamptz NOT NULL DEFAULT NOW(),
+			updated_at         timestamptz NOT NULL DEFAULT NOW(),
+			CONSTRAINT webtexting_missed_call_log_pkey PRIMARY KEY (xml_cdr_uuid)
+		)");
+		$database->execute("CREATE INDEX IF NOT EXISTS idx_webtexting_auto_responses_enabled ON webtexting_auto_responses (domain_uuid, local_number) WHERE enabled = true");
+		$database->execute("CREATE INDEX IF NOT EXISTS idx_webtexting_missed_call_cooldown ON webtexting_missed_call_log (domain_uuid, local_number, caller_number, created_at DESC) WHERE status IN ('sent', 'processing', 'failed')");
+		$database->execute("CREATE INDEX IF NOT EXISTS idx_webtexting_missed_call_rate_limit ON webtexting_missed_call_log (domain_uuid, local_number, created_at DESC) WHERE status IN ('sent', 'processing', 'failed')");
+
 		unset($webtexting_execute, $default_applied, $unique_applied);
 }

@@ -12,7 +12,7 @@ $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 $payload = [];
 if ($method === 'POST') {
     $contentType = $_SERVER['CONTENT_TYPE'] ?? '';
-    if (stripos($contentType, 'application/json') === false) {
+    if (!ScheduledMessageHelper::isJsonContentType($contentType)) {
         http_response_code(415);
         echo json_encode(["error" => "Content-Type must be application/json."], JSON_INVALID_UTF8_SUBSTITUTE);
         die();

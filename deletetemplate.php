@@ -78,6 +78,23 @@ if (!$deleted) {
     die();
 }
 
+// Unlink any missed-call auto-response rules referencing this deleted template (#35)
+try {
+    $database->execute(
+        "UPDATE webtexting_auto_responses
+         SET template_uuid = NULL,
+             template_name = NULL
+         WHERE domain_uuid = :domain_uuid
+           AND template_uuid = :template_uuid",
+        [
+            'domain_uuid' => $domain_uuid,
+            'template_uuid' => $templateUUID,
+        ]
+    );
+} catch (Throwable $ignored) {
+    // Table may not be migrated yet in older environments
+}
+
 echo json_encode([
     "ok" => true,
     "deleted" => true,
