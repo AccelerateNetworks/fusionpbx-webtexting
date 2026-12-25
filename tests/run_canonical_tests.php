@@ -1342,9 +1342,90 @@ $assertSame(true, str_contains($uaEndpointSrc, 'UnansweredAlertHelper::isJsonCon
 $assertSame(true, str_contains($uaEndpointSrc, 'enabled_at'), '#54 endpoint preserves enabled_at on edits');
 $assertSame(true, str_contains($uaEndpointSrc, 'worker_last_run_at'), '#54 endpoint exposes worker_last_run_at');
 
+// ---- MessageSyncHelper (#106 Cross-Channel Sync, Non-Deleted Backfill & Synced Delete) ----
+require_once __DIR__ . '/../src/MessageSyncHelper.php';
+
+$assertSame(true, MessageSyncHelper::isJsonContentType('application/json; charset=utf-8'), '#106 isJsonContentType accepts application/json');
+$assertSame(false, MessageSyncHelper::isJsonContentType('text/plain; a=application/json'), '#106 isJsonContentType rejects CSRF bypass');
+$assertSame('tok-1', MessageSyncHelper::extractServiceToken(['HTTP_AUTHORIZATION' => 'Bearer tok-1']), '#106 extracts Bearer token');
+$assertSame('tok-redir', MessageSyncHelper::extractServiceToken(['REDIRECT_HTTP_AUTHORIZATION' => 'Bearer tok-redir']), '#106 extracts REDIRECT_HTTP_AUTHORIZATION fallback');
+$assertSame('sec-2', MessageSyncHelper::extractServiceToken(['HTTP_X_CLIENT_SECRET' => 'sec-2']), '#106 extracts X-Client-Secret header');
+$assertSame(null, MessageSyncHelper::extractServiceToken([]), '#106 returns null when no service token');
+$assertSame(true, MessageSyncHelper::verifyServiceToken('secret123', 'secret123'), '#106 verifies matching token');
+$assertSame(false, MessageSyncHelper::verifyServiceToken('', 'secret123'), '#106 fails closed on empty expected token');
+$assertSame(false, MessageSyncHelper::verifyServiceToken('secret123', 'wrong'), '#106 rejects mismatched token');
+$assertSame(false, MessageSyncHelper::isDbError(false, ['code' => '200']), '#106 treats 0-row false with code 200 as not-found (not 500)');
+$assertSame(true, MessageSyncHelper::isDbError(false, ['code' => '500', 'message' => 'SQLSTATE']), '#106 detects real DB error');
+
+$sinceNull = MessageSyncHelper::parseSinceCursor('');
+$assertSame(true, $sinceNull['ok'] && $sinceNull['utc'] === null, '#106 empty since returns null utc');
+$sinceNoTz = MessageSyncHelper::parseSinceCursor('2026-12-25T10:00:00');
+$assertSame(false, $sinceNoTz['ok'], '#106 rejects since without timezone');
+$sinceLoose = MessageSyncHelper::parseSinceCursor('yesterday Z');
+$assertSame(false, $sinceLoose['ok'], '#106 rejects loose relative timestamp yesterday Z');
+$sinceOffset = MessageSyncHelper::parseSinceCursor('2026-12-25T10:00:00-08:00');
+$assertSame(true, $sinceOffset['ok'], '#106 accepts since with explicit timezone offset');
+$assertSame('2026-12-25T18:00:00.000000Z', $sinceOffset['utc'] ?? null, '#106 normalizes since to UTC with microseconds');
+
+$assertSame(1, MessageSyncHelper::clampLimit(0), '#106 clamps limit min to 1');
+$assertSame(200, MessageSyncHelper::clampLimit(999), '#106 clamps limit max to 200');
+$assertSame(100, MessageSyncHelper::clampLimit('bad'), '#106 defaults non-numeric limit to 100');
+
+$syncSql = MessageSyncHelper::buildBackfillMessagesSql(true, true, 50);
+$assertSame(true, str_contains($syncSql, 'AND NOT EXISTS'), '#106 backfill SQL uses NOT EXISTS (safe against duplicate thread rows)');
+$assertSame(true, str_contains($syncSql, "m.start_stamp <= (t.deleted_at AT TIME ZONE 'UTC')"), '#106 backfill SQL strictly excludes messages at/before deleted_at');
+$assertSame(true, str_contains($syncSql, 'm.message_uuid > :after_uuid::uuid'), '#106 backfill SQL uses deterministic keyset pagination');
+$assertSame(true, str_contains($syncSql, 'LIMIT 51'), '#106 backfill SQL fetches limit+1 for has_more');
+$delSql = MessageSyncHelper::buildDeletedThreadsSql(true);
+$assertSame(true, str_contains($delSql, 'deleted_at >= :since_utc::timestamptz'), '#106 deleted tombstones SQL filters by since');
+$assertSame(true, str_contains($delSql, 'AS revived'), '#106 deleted tombstones SQL exposes revived flag');
+
+$delDto = MessageSyncHelper::formatDeletedThreadRow([
+    'thread_uuid' => 't-1',
+    'local_number' => '12065550100',
+    'remote_number' => '14255550199',
+    'group_uuid' => null,
+    'deleted_at' => '2026-12-25T10:00:00.000000Z',
+    'last_message' => '2026-12-25T10:05:00.000000Z',
+    'revived' => 't',
+]);
+$assertSame(true, $delDto['revived'], '#106 formatDeletedThreadRow normalizes revived=t to true');
+
+$syncDto = MessageSyncHelper::formatMessageRow([
+    'message_uuid' => 'm-1',
+    'direction' => 'outgoing',
+    'from_number' => '12065550100',
+    'to_number' => '14255550199',
+    'group_uuid' => null,
+    'group_members' => '12065550100, 14255550199',
+    'content_type' => 'text/plain',
+    'message' => 'Sent from web or email',
+    'delivered' => 't',
+    'sent_at' => '2026-12-25T18:00:00.000000Z',
+], ['filename' => 'photo.jpg', 'content_type' => 'image/jpeg', 'size' => 1234, 'url' => 'https://example.com/signed']);
+$assertSame('14255550199', $syncDto['remote_number'], '#106 outgoing message computes remote_number = to_number');
+$assertSame(true, $syncDto['delivered'], '#106 normalizes postgres t boolean to true');
+$assertSame(['12065550100', '14255550199'], $syncDto['group_members'], '#106 parses group_members list');
+$assertSame('photo.jpg', $syncDto['media']['filename'] ?? null, '#106 carries structured media metadata');
+
+$syncEndpointSrc = file_get_contents(__DIR__ . '/../sync-messages.php');
+$assertSame(true, str_contains($syncEndpointSrc, 'MessageSyncHelper::SYNC_SECRET_SETTING'), '#106 endpoint uses dedicated webtexting_sync_token (not carrier inbound token)');
+$assertSame(true, str_contains($syncEndpointSrc, 'MessageSyncHelper::isDbError'), '#106 endpoint distinguishes 404 from 500 DB errors');
+$assertSame(true, str_contains($syncEndpointSrc, 'LEAST(:watermark_utc::timestamptz, NOW())'), '#106 endpoint supports clamped client delete watermark');
+$assertSame(true, str_contains($syncEndpointSrc, 'INSERT INTO webtexting_threads'), '#106 endpoint inserts tombstone when deleting unmatched remote_number/group_uuid');
+$assertSame(true, str_contains($syncEndpointSrc, 'MessageSyncHelper::isJsonContentType'), '#106 endpoint enforces exact JSON media type on POST');
+$assertSame(true, str_contains($syncEndpointSrc, 'CPIM::fromString'), '#106 endpoint parses CPIM via CPIM::fromString');
+$assertSame(true, str_contains($syncEndpointSrc, 'S3Helper::GetDownloadURL'), '#106 endpoint re-signs CPIM media URLs on read');
+
+$secretsSrc = file_get_contents(__DIR__ . '/../src/WebtextingSecrets.php');
+$assertSame(true, str_contains($secretsSrc, "'webtexting_sync_token'"), '#106 WebtextingSecrets loads dedicated webtexting_sync_token');
+
+$threadActionSrc = file_get_contents(__DIR__ . '/../thread-action.php');
+$assertSame(true, str_contains($threadActionSrc, 'MessageSyncHelper::isJsonContentType'), '#106 thread-action.php tightened to exact JSON media type');
+
 if ($failures > 0) {
     fwrite(STDERR, sprintf("FAILED: %d failures, %d passed\n", $failures, $passed));
     exit(1);
 }
 
-echo sprintf("OK: %d Canonical + AdminRouting + MessageSearch + ThreadLifecycle + EmailReply + UploadHelper + Dashboard + OutboundDelivery + KeywordAutoResponder + ScheduledMessages + MissedCallResponder + VoicemailAutoProvisioner + UnansweredAlerts assertions passed (PHP %s)\n", $passed, PHP_VERSION);
+echo sprintf("OK: %d Canonical + AdminRouting + MessageSearch + ThreadLifecycle + EmailReply + UploadHelper + Dashboard + OutboundDelivery + KeywordAutoResponder + ScheduledMessages + MissedCallResponder + VoicemailAutoProvisioner + UnansweredAlerts + MessageSync assertions passed (PHP %s)\n", $passed, PHP_VERSION);

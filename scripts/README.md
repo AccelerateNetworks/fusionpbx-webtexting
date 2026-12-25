@@ -34,3 +34,18 @@ To enable it globally or for a specific domain, add a FusionPBX Default or Domai
 - Type: `boolean`
 - Value: `true`
 - Enabled: `true`
+
+## Dedicated Service Secret for #106 (`sync-messages.php`)
+Service-to-service sync/backfill clients (e.g., Flexisip/Linphone bridge) authenticate with `Authorization: Bearer <token>` or `X-Client-Secret: <token>` using a **dedicated** secret separate from the carrier webhook `acceleratenetworks_inbound_token`:
+- Category: `webtexting`
+- Subcategory: `webtexting_sync_token`
+- Type: `text`
+- Value: `<strong random secret>`
+- Enabled: `true`
+
+**Sync contract notes:**
+- `GET /app/webtexting/sync-messages.php?local_number=1NXXNXXXXXX&since=<ISO-8601>&after_uuid=<uuid>&limit=100`
+  - Paginate using `next_cursor.since` + `next_cursor.after_uuid` (do not use `server_time` as a cursor; a bare `since` without `after_uuid` uses `>=`, so deduplicate by `message_uuid`).
+  - Apply `deleted_threads` using `tombstone_rule = "delete_messages_at_or_before_deleted_at"` (check `revived: true` so newly arrived post-delete messages are kept).
+- `POST /app/webtexting/sync-messages.php` with `{"local_number":"1NXXNXXXXXX","action":"delete","remote_number":"14255550199","watermark":"2026-12-25T10:00:00Z"}`
+  - Passing `watermark` (clamped to server `NOW()`) ensures offline deletes never hide newer messages received later.

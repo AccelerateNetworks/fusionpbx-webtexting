@@ -2,6 +2,7 @@
 require_once __DIR__ . "/vendor/autoload.php";
 require_once __DIR__ . "/src/Canonical.php";
 require_once __DIR__ . "/src/ThreadLifecycleHelper.php";
+require_once __DIR__ . "/src/MessageSyncHelper.php";
 require_once "root.php";
 require_once "resources/require.php";
 require_once "resources/check_auth.php";
@@ -14,8 +15,8 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'POST') {
     die();
 }
 
-$contentType = strtolower((string) ($_SERVER['CONTENT_TYPE'] ?? ''));
-if ($contentType === '' || strpos($contentType, 'application/json') === false) {
+$contentType = (string) ($_SERVER['CONTENT_TYPE'] ?? '');
+if (!MessageSyncHelper::isJsonContentType($contentType)) {
     http_response_code(415);
     echo json_encode(["error" => "Content-Type must be application/json"], JSON_INVALID_UTF8_SUBSTITUTE);
     die();
