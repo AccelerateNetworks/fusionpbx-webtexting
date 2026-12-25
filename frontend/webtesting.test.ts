@@ -2252,3 +2252,117 @@ describe('#35 Automatic Missed Call Text Response', () => {
         }
     });
 });
+
+describe('#54 Unanswered Incoming SMS Email Alerts', () => {
+    test('fetchUnansweredAlerts, saveUnansweredAlerts, and EmailForwardMenu UI guards work cleanly', async () => {
+        const {
+            fetchUnansweredAlerts,
+            saveUnansweredAlerts,
+            UNANSWERED_DELAY_OPTIONS,
+            snapOption,
+        } = await import('./lib/unansweredAlerts');
+        const EmailForwardMenu = (await import('./components/EmailForwardMenu/EmailForwardMenu.vue')).default as any;
+
+        expect(snapOption(20, UNANSWERED_DELAY_OPTIONS, 15)).toBe(15);
+        expect(snapOption(90, UNANSWERED_DELAY_OPTIONS, 15)).toBe(60);
+
+        const origFetch = globalThis.fetch;
+        try {
+            globalThis.fetch = vi.fn(async (_url: any, init: any) => {
+                if (init?.method === 'GET') {
+                    return {
+                        ok: true,
+                        json: async () => ({
+                            ok: true,
+                            local_number: '12065550100',
+                            local_numbers: ['12065550100'],
+                            suggested_email: 'vm@example.com',
+                            setting: null,
+                            last_activity: {
+                                status: 'sent',
+                                remote_number: '14255550199',
+                                recipient_email: 'vm@example.com',
+                                error_message: null,
+                                created_at: '2026-12-25T21:00:00Z',
+                            },
+                        }),
+                    } as any;
+                }
+                const body = JSON.parse(init.body);
+                return {
+                    ok: true,
+                    json: async () => ({
+                        ok: true,
+                        setting: {
+                            alert_setting_uuid: 'ua-1',
+                            local_number: body.local_number || '12065550100',
+                            email_address: body.email_address,
+                            delay_minutes: body.delay_minutes,
+                            cooldown_minutes: body.cooldown_minutes,
+                            enabled: body.enabled,
+                        },
+                    }),
+                } as any;
+            }) as any;
+
+            const fetched = await fetchUnansweredAlerts('ext-1');
+            expect(fetched.ok).toBe(true);
+            if (fetched.ok) {
+                expect(fetched.suggestedEmail).toBe('vm@example.com');
+            }
+
+            const ctx: any = {
+                ...EmailForwardMenu.data.call({ $props: { ownNumber: '12065550100' } }),
+                $props: { ownNumber: '12065550100' },
+                extensionUUID: 'ext-1',
+                extension_uuid: '',
+                $route: { query: {} },
+                effectiveExtensionUUID: 'ext-1',
+                ...EmailForwardMenu.methods,
+            };
+            await ctx.loadUnansweredAlertSettings();
+            expect(ctx.alertLoaded).toBe(true);
+            expect(ctx.alertEmail).toBe('vm@example.com');
+            expect(EmailForwardMenu.computed.alertLastActivitySummary.call(ctx)).toContain('Last alert: Sent for (425) 555-0199');
+            expect(EmailForwardMenu.computed.alertWorkerNotScheduled.call(ctx)).toBe(false);
+
+            // Humanizes cooldown_active & surfaces worker-not-scheduled warning when enabled with no heartbeat
+            ctx.alertEnabled = true;
+            ctx.alertWorkerLastRunAt = null;
+            expect(EmailForwardMenu.computed.alertWorkerNotScheduled.call(ctx)).toBe(true);
+            ctx.alertLastActivity = {
+                status: 'skipped',
+                remote_number: '14255550199',
+                recipient_email: 'vm@example.com',
+                error_message: 'cooldown_active',
+                created_at: '2026-12-25T21:00:00Z',
+            };
+            expect(EmailForwardMenu.computed.alertLastActivitySummary.call(ctx)).toContain('Skipped (cooldown active)');
+
+            // Blank email rejected client-side before fetch when enabled
+            ctx.alertEnabled = true;
+            ctx.alertEmail = 'invalid';
+            await ctx.submitUnansweredAlertSettings();
+            expect(ctx.alertError).toContain('valid email');
+
+            // Valid save succeeds
+            ctx.alertEmail = 'team@example.com';
+            ctx.alertDelay = 30;
+            await ctx.submitUnansweredAlertSettings();
+            expect(ctx.alertError).toBe('');
+            expect(ctx.alertSuccess).toContain('saved and enabled');
+
+            const savedDirect = await saveUnansweredAlerts({
+                extensionUUID: 'ext-1',
+                localNumber: '12065550100',
+                enabled: false,
+                emailAddress: 'team@example.com',
+                delayMinutes: 15,
+                cooldownMinutes: 60,
+            });
+            expect(savedDirect.ok).toBe(true);
+        } finally {
+            globalThis.fetch = origFetch;
+        }
+    });
+});

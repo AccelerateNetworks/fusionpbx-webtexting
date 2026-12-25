@@ -2,6 +2,7 @@
 declare(strict_types=1);
 // require_once "app/webtexting/sse.php";
 require_once __DIR__ . '/KeywordAutoResponder.php';
+require_once __DIR__ . '/VoicemailAutoProvisioner.php';
 use Minishlink\WebPush\WebPush;
 use Minishlink\WebPush\Subscription;
 
@@ -10,12 +11,25 @@ final class Messages
 
     public static function IncomingSMS(string $from, string $to, string $body)
     {
+        $welcomeEmail = null;
         $destination = LocalNumber::Get($to);
+        if ($destination == null && class_exists('VoicemailAutoProvisioner')) {
+            $provisioned = VoicemailAutoProvisioner::tryAutoRegister($to, $from, $body);
+            if (is_array($provisioned) && ($provisioned['destination'] ?? null) instanceof LocalNumber) {
+                $destination = $provisioned['destination'];
+                $welcomeEmail = $provisioned['welcomeEmail'] ?? null;
+            }
+        }
         if ($destination == null) {
             return false;
         }
 
         Messages::_incoming($destination, $from, $to, $body, "text/plain", null);
+
+        // Dispatch welcome email AFTER the message is saved so slow SMTP never blocks persistence (#53)
+        if (is_array($welcomeEmail) && class_exists('VoicemailAutoProvisioner')) {
+            VoicemailAutoProvisioner::dispatchWelcomeEmail($welcomeEmail);
+        }
 
         // Evaluate enabled domain Keyword Auto-Response rules (STOP/HELP/INFO/custom) on 1-on-1 inbound SMS (#56)
         if (class_exists('KeywordAutoResponder')) {
@@ -37,7 +51,15 @@ final class Messages
      */
     public static function IncomingMMS(string $from, string $to, array $attachments, array $filenames, array $additionalRecipients)
     {
+        $welcomeEmail = null;
         $destination = LocalNumber::Get($to);
+        if ($destination == null && class_exists('VoicemailAutoProvisioner')) {
+            $provisioned = VoicemailAutoProvisioner::tryAutoRegister($to, $from, '(Media message)');
+            if (is_array($provisioned) && ($provisioned['destination'] ?? null) instanceof LocalNumber) {
+                $destination = $provisioned['destination'];
+                $welcomeEmail = $provisioned['welcomeEmail'] ?? null;
+            }
+        }
         if ($destination == null) {
             return false;
         }
@@ -83,6 +105,10 @@ final class Messages
             $c->headers = array_merge($sharedHeaders, $c->headers);
 
             Messages::_incoming($destination, $from, $to, $c, "message/cpim", $groupUUID);
+        }
+
+        if (is_array($welcomeEmail) && class_exists('VoicemailAutoProvisioner')) {
+            VoicemailAutoProvisioner::dispatchWelcomeEmail($welcomeEmail);
         }
 
         return true;

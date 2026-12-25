@@ -1169,9 +1169,182 @@ $assertSame(true, str_contains($mcEndpointSrc, 'MissedCallResponderHelper::isJso
 $assertSame(true, str_contains($mcEndpointSrc, 'isKeywordAutoResponseTemplate'), '#35 endpoint rejects keyword templates');
 $assertSame(true, str_contains($mcEndpointSrc, 'template_missing'), '#35 endpoint returns template_missing flag');
 
+// ---- VoicemailAutoProvisioner (#53) & UnansweredAlertHelper (#54) ----
+require_once __DIR__ . '/../src/LocalNumber.php';
+require_once __DIR__ . '/../src/VoicemailAutoProvisioner.php';
+require_once __DIR__ . '/../src/UnansweredAlertHelper.php';
+
+$assertSame(true, VoicemailAutoProvisioner::isEmailSendSuccess(true), '#53 isEmailSendSuccess accepts boolean true');
+$assertSame(true, VoicemailAutoProvisioner::isEmailSendSuccess('Added to queue'), '#53 isEmailSendSuccess accepts FusionPBX Added to queue string');
+$assertSame(false, VoicemailAutoProvisioner::isEmailSendSuccess('SQLSTATE[23505]: duplicate key'), '#53 isEmailSendSuccess rejects SQL error strings');
+$assertSame(false, VoicemailAutoProvisioner::isEmailSendSuccess(false), '#53 isEmailSendSuccess rejects boolean false');
+$assertSame(false, VoicemailAutoProvisioner::isEmailSendSuccess(''), '#53 isEmailSendSuccess rejects empty string');
+
+$assertSame(['alice@example.com', 'bob@example.com'], VoicemailAutoProvisioner::parseValidEmails('alice@example.com; bob@example.com, ALICE@example.com'), '#53 parses, trims, deduplicates valid voicemail emails');
+$assertSame([], VoicemailAutoProvisioner::parseValidEmails("bad@example.com\r\nBcc: evil@example.com"), '#53 rejects CR/LF header injection in voicemail_mail_to');
+$assertSame([], VoicemailAutoProvisioner::parseValidEmails('not-an-email'), '#53 rejects malformed voicemail email');
+
+$vmCandSql = VoicemailAutoProvisioner::findVoicemailCandidateSql();
+$assertSame(true, str_contains($vmCandSql, 'INNER JOIN v_destinations vd'), '#53 candidate query requires enabled v_destinations in same domain_uuid');
+$assertSame(true, str_contains($vmCandSql, 'vd.domain_uuid = e.domain_uuid'), '#53 candidate query blocks cross-tenant caller ID capture');
+$assertSame(true, str_contains($vmCandSql, "e.enabled = 'true'"), '#53 candidate query uses text-and-bool-safe enabled check');
+
+$welcome = VoicemailAutoProvisioner::buildWelcomeEmail('customer.callpipe.com', '12065550100', '14255550199', 'Hi <script>alert(1)</script>');
+$assertSame(true, str_contains($welcome['subject'], '(425) 555-0199'), '#53 welcome email subject formats sender');
+$assertSame(false, str_contains($welcome['subject'], "\xE2\x80\x94"), '#53 welcome email subject uses plain ASCII hyphen for ISO-8859-1 safety');
+$assertSame(false, str_contains($welcome['html'], '<script>'), '#53 welcome email HTML-escapes SMS preview');
+$assertSame(true, str_contains($welcome['html'], 'https://customer.callpipe.com/app/webtexting/threadlist.php'), '#53 welcome email includes Web Texting link');
+
+// Ambiguous match (>1 extensions share caller ID) must NEVER auto-register
+$ambigDb = new class {
+    public function select($sql, $params, $mode) {
+        return [
+            ['extension_uuid' => 'e1', 'domain_uuid' => 'd1', 'extension' => '101', 'domain_name' => 'a.test', 'voicemail_mail_to' => 'a@a.test'],
+            ['extension_uuid' => 'e2', 'domain_uuid' => 'd1', 'extension' => '102', 'domain_name' => 'a.test', 'voicemail_mail_to' => 'b@a.test'],
+        ];
+    }
+};
+$ambigRes = VoicemailAutoProvisioner::tryAutoRegister('12065550100', '14255550199', 'Hello', $ambigDb, true);
+$assertSame(null, $ambigRes, '#53 ambiguous DID (>1 extension match) does not auto-register');
+
+// Opt-in feature flag off by default: never auto-registers when setting is disabled
+$offDb = new class {
+    public function select($sql, $params, $mode) {
+        if ($mode === 'all') {
+            return [[
+                'extension_uuid' => 'ext-vm-1',
+                'domain_uuid' => 'dom-vm-1',
+                'extension' => '101',
+                'domain_name' => 'cust.callpipe.com',
+                'voicemail_mail_to' => 'owner@cust.test',
+            ]];
+        }
+        return null;
+    }
+};
+$assertSame(null, VoicemailAutoProvisioner::tryAutoRegister('(206) 555-0100', '425-555-0199', 'Hi', $offDb), '#53 opt-in setting defaults to off');
+
+// Unique match with feature enabled returns properly initialized LocalNumber + deferred welcomeEmail
+$uniqDb = new class {
+    public int $calls = 0;
+    public function select($sql, $params, $mode) {
+        $this->calls++;
+        if ($this->calls === 1) {
+            return [[
+                'extension_uuid' => 'ext-vm-1',
+                'domain_uuid' => 'dom-vm-1',
+                'extension' => '101',
+                'domain_name' => 'cust.callpipe.com',
+                'voicemail_mail_to' => 'owner@cust.test',
+            ]];
+        }
+        return ['phone_number' => '12065550100', 'extension_uuid' => 'ext-vm-1', 'domain_uuid' => 'dom-vm-1'];
+    }
+};
+$uniqRes = VoicemailAutoProvisioner::tryAutoRegister('(206) 555-0100', '425-555-0199', 'Are you open today?', $uniqDb, true);
+$assertSame(true, is_array($uniqRes) && ($uniqRes['destination'] ?? null) instanceof LocalNumber, '#53 unique match returns initialized LocalNumber');
+$assertSame('ext-vm-1', $uniqRes['destination']->extensionUUID ?? null, '#53 LocalNumber carries extensionUUID');
+$assertSame('101', $uniqRes['destination']->extension ?? null, '#53 LocalNumber carries extension');
+$assertSame('dom-vm-1', $uniqRes['destination']->domainUUID ?? null, '#53 LocalNumber carries domainUUID');
+$assertSame('cust.callpipe.com', $uniqRes['destination']->domainName ?? null, '#53 LocalNumber carries domainName');
+$assertSame('owner@cust.test', $uniqRes['welcomeEmail']['recipients'] ?? null, '#53 welcomeEmail targets voicemail_mail_to');
+
+$dispatched = [];
+$assertSame(true, VoicemailAutoProvisioner::dispatchWelcomeEmail(
+    $uniqRes['welcomeEmail'],
+    static function (string $dom, string $rcpt, string $subj, string $html) use (&$dispatched) {
+        $dispatched[] = [$dom, $rcpt];
+        return 'Added to queue';
+    }
+), '#53 dispatchWelcomeEmail accepts Added to queue');
+$assertSame(false, VoicemailAutoProvisioner::dispatchWelcomeEmail(
+    $uniqRes['welcomeEmail'],
+    static fn() => 'SQL error: permission denied'
+), '#53 dispatchWelcomeEmail rejects error string');
+
+// #54 UnansweredAlertHelper validation, SQL & processor
+$assertSame(true, UnansweredAlertHelper::isJsonContentType('application/json; charset=utf-8'), '#54 isJsonContentType accepts application/json');
+$assertSame(false, UnansweredAlertHelper::isJsonContentType('text/plain; a=application/json'), '#54 isJsonContentType rejects CSRF bypass');
+$assertSame(true, UnansweredAlertHelper::isEmailSendSuccess(true), '#54 isEmailSendSuccess accepts true');
+$assertSame(true, UnansweredAlertHelper::isEmailSendSuccess('Added to queue'), '#54 isEmailSendSuccess accepts Added to queue');
+$assertSame(false, UnansweredAlertHelper::isEmailSendSuccess('ERROR: insert failed'), '#54 isEmailSendSuccess rejects SQL error string');
+$assertSame(false, UnansweredAlertHelper::validateSettingsPayload(['enabled' => true, 'email_address' => '', 'delay_minutes' => 15, 'cooldown_minutes' => 60], '12065550100')['ok'], '#54 requires valid email when enabled');
+$assertSame(false, UnansweredAlertHelper::validateSettingsPayload(['enabled' => true, 'email_address' => "a@b.com\r\nX: y", 'delay_minutes' => 15, 'cooldown_minutes' => 60], '12065550100')['ok'], '#54 rejects CR/LF in alert email');
+$assertSame(false, UnansweredAlertHelper::validateSettingsPayload(['enabled' => true, 'email_address' => 'a@b.com', 'delay_minutes' => 2, 'cooldown_minutes' => 60], '12065550100')['ok'], '#54 rejects delay < 5 min');
+$assertSame(false, UnansweredAlertHelper::validateSettingsPayload(['enabled' => true, 'email_address' => 'a@b.com', 'delay_minutes' => 1440, 'cooldown_minutes' => 60], '12065550100')['ok'], '#54 rejects delay > 720 min so it never collides with 24h lookback');
+$uaOk = UnansweredAlertHelper::validateSettingsPayload(['enabled' => true, 'email_address' => 'team@example.com', 'delay_minutes' => 15, 'cooldown_minutes' => 60], '(206) 555-0100');
+$assertSame(true, $uaOk['ok'], '#54 accepts valid settings payload');
+$assertSame('12065550100', $uaOk['local_number'] ?? null, '#54 canonicalizes local_number');
+
+$uaSql = UnansweredAlertHelper::findUnansweredInboundMessagesSql();
+$assertSame(true, str_contains($uaSql, 'DISTINCT ON (m.domain_uuid, s.extension_uuid, s.local_number, m.from_number)'), '#54 query deduplicates per conversation');
+$assertSame(true, str_contains($uaSql, 'COALESCE(s.enabled_at, s.updated_at)'), '#54 query uses enabled_at so edits do not drop pending alerts');
+$assertSame(true, str_contains($uaSql, 'm.from_number <> m.to_number'), '#54 query excludes self-sent texts');
+$assertSame(true, str_contains($uaSql, "m.from_number ~ '^1[2-9][0-9]{2}[2-9][0-9]{6}$'"), '#54 query excludes short-code 2FA senders');
+$assertSame(true, str_contains($uaSql, 't.archived_at IS NULL'), '#54 query excludes archived threads');
+$assertSame(true, str_contains($uaSql, 't.deleted_at IS NULL'), '#54 query excludes soft-deleted threads');
+$assertSame(true, str_contains($uaSql, 'webtexting_threads_last_seen ls'), '#54 query excludes already-seen threads');
+$assertSame(true, str_contains($uaSql, 'NOT EXISTS'), '#54 query excludes messages already answered by an outgoing reply');
+$assertSame(true, str_contains(UnansweredAlertHelper::cooldownCheckSql(60), "status IN ('sent', 'processing')"), '#54 cooldown SQL counts sent and processing');
+
+$uaRow = [
+    'message_uuid' => '550e8400-e29b-41d4-a716-446655440554',
+    'domain_uuid' => 'dom-1',
+    'extension_uuid' => 'ext-1',
+    'local_number' => '12065550100',
+    'remote_number' => '14255550199',
+    'email_address' => 'team@example.com',
+    'domain_name' => 'cust.callpipe.com',
+    'message' => 'Hello, is anyone there?',
+    'content_type' => 'text/plain',
+    'delay_minutes' => 15,
+    'cooldown_minutes' => 60,
+];
+$uaEmails = [];
+$uaRes = UnansweredAlertHelper::processCandidateMessage(
+    $uaRow,
+    static function (string $dom, string $rcpt, string $subj, string $html) use (&$uaEmails) {
+        $uaEmails[] = [$dom, $rcpt, $subj, $html];
+        return 'Added to queue';
+    },
+    static fn(): bool => true,
+    static fn(): bool => false
+);
+$assertSame('sent', $uaRes['status'], '#54 processCandidateMessage records sent on Added to queue');
+$assertSame(1, count($uaEmails), '#54 invokes email sender once');
+$assertSame(true, str_contains($uaEmails[0][3] ?? '', 'Do not reply directly to this reminder email'), '#54 alert email clarifies not to reply to reminder directly');
+
+// SQL error string from email::send() MUST be recorded as failed, NOT sent
+$uaSqlErr = UnansweredAlertHelper::processCandidateMessage(
+    $uaRow,
+    static fn() => 'SQLSTATE[42P01]: relation does not exist',
+    static fn(): bool => true,
+    static fn(): bool => false
+);
+$assertSame('failed', $uaSqlErr['status'], '#54 email::send() SQL error string recorded as failed');
+
+$uaCool = UnansweredAlertHelper::processCandidateMessage(
+    $uaRow,
+    static fn() => 'Added to queue',
+    static fn(): bool => true,
+    static fn(): bool => true
+);
+$assertSame('skipped', $uaCool['status'], '#54 cooldown active skips alert');
+$assertSame('cooldown_active', $uaCool['error_message'], '#54 logs cooldown_active');
+
+$uaWorkerSrc = file_get_contents(__DIR__ . '/../scripts/process-unanswered-email-alerts.php');
+$assertSame(true, str_contains($uaWorkerSrc, "PHP_SAPI !== 'cli'"), '#54 worker enforces CLI-only execution');
+$assertSame(true, str_contains($uaWorkerSrc, 'pg_try_advisory_lock'), '#54 worker takes PostgreSQL advisory lock');
+$assertSame(true, str_contains($uaWorkerSrc, 'WORKER_HEARTBEAT_SETTING'), '#54 worker records heartbeat in webtexting_settings');
+
+$uaEndpointSrc = file_get_contents(__DIR__ . '/../unanswered-alerts.php');
+$assertSame(true, str_contains($uaEndpointSrc, 'UnansweredAlertHelper::isJsonContentType'), '#54 endpoint enforces exact JSON media type');
+$assertSame(true, str_contains($uaEndpointSrc, 'enabled_at'), '#54 endpoint preserves enabled_at on edits');
+$assertSame(true, str_contains($uaEndpointSrc, 'worker_last_run_at'), '#54 endpoint exposes worker_last_run_at');
+
 if ($failures > 0) {
     fwrite(STDERR, sprintf("FAILED: %d failures, %d passed\n", $failures, $passed));
     exit(1);
 }
 
-echo sprintf("OK: %d Canonical + AdminRouting + MessageSearch + ThreadLifecycle + EmailReply + UploadHelper + Dashboard + OutboundDelivery + KeywordAutoResponder + ScheduledMessages + MissedCallResponder assertions passed (PHP %s)\n", $passed, PHP_VERSION);
+echo sprintf("OK: %d Canonical + AdminRouting + MessageSearch + ThreadLifecycle + EmailReply + UploadHelper + Dashboard + OutboundDelivery + KeywordAutoResponder + ScheduledMessages + MissedCallResponder + VoicemailAutoProvisioner + UnansweredAlerts assertions passed (PHP %s)\n", $passed, PHP_VERSION);
